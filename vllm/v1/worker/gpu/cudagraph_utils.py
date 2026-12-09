@@ -205,6 +205,8 @@ def get_uniform_decode_token_count(
 
 
 class CudaGraphManager:
+    requires_exact_prefill_rows = False
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -472,7 +474,7 @@ class CudaGraphManager:
                         # Prepare inputs and get forward function
                         compile_full_graph = (
                             desc.cg_mode != CUDAGraphMode.PIECEWISE
-                            and graph_policy().compile_graph
+                            and graph_policy(self.vllm_config).compile_graph
                             and _worker_device_is_pre_ampere()
                         )
                         if not compile_full_graph:
@@ -537,6 +539,13 @@ class CudaGraphManager:
         """Find matching cudagraph descriptor from priority-ordered candidates."""
         if self._graphs_captured and 0 < num_tokens < len(self._candidates):
             for desc in self._candidates[num_tokens]:
+                if (
+                    self.requires_exact_prefill_rows
+                    and uniform_token_count is None
+                    and desc.cg_mode == CUDAGraphMode.PIECEWISE
+                    and desc.num_tokens != num_tokens
+                ):
+                    continue
                 if _is_compatible(desc, num_reqs, num_tokens, uniform_token_count):
                     return desc
         return BatchExecutionDescriptor(
@@ -581,8 +590,11 @@ class ModelCudaGraphManager(CudaGraphManager):
         device: torch.device,
         cudagraph_mode: CUDAGraphMode,
         decode_query_len: int,
+        *,
+        requires_exact_prefill_rows: bool = False,
     ):
         super().__init__(vllm_config, device, cudagraph_mode, decode_query_len)
+        self.requires_exact_prefill_rows = requires_exact_prefill_rows
         # Used for FULL CUDA graphs. PW CUDA graphs do not use these.
         self.hidden_states: torch.Tensor | None = None
         self.aux_hidden_states: list[torch.Tensor] = []
@@ -591,6 +603,7 @@ class ModelCudaGraphManager(CudaGraphManager):
         self._long_attention_graphs: dict[
             BatchExecutionDescriptor, BatchExecutionDescriptor
         ] = {}
+        from vllm.runtime_resources import runtime_resources_for
         from vllm.v1.attention.ops.sm70_grouped_long import (
             long_attention_batch_query_rows,
             long_attention_enabled,
@@ -602,8 +615,11 @@ class ModelCudaGraphManager(CudaGraphManager):
         )
 
         attention_options = vllm_config.attention_config.flash_v100.options
+        vram_budget = runtime_resources_for(vllm_config).get("gpu_memory_budget_bytes")
+        tight_vram = isinstance(vram_budget, int) and 0 < vram_budget <= (18 << 30)
         if (
-            long_attention_enabled(attention_options)
+            not tight_vram
+            and long_attention_enabled(attention_options)
             and current_platform.is_cuda()
             and current_platform.is_device_capability((7, 0))
             and self.dp_size == 1
@@ -697,6 +713,14 @@ class ModelCudaGraphManager(CudaGraphManager):
             and 0 < cpu_upper_bounds.numel() <= desc.num_reqs
             and 0 < int(cpu_upper_bounds.max()) <= short.attention_context_bucket
         ):
+            logger.info_once(
+                "QSA short-context graph replay selected: requests=%d "
+                "query_rows=%d bound=%d.",
+                desc.num_reqs,
+                desc.uniform_token_count,
+                short.attention_context_bucket,
+                scope="process",
+            )
             return short
         variant = self._long_attention_graphs.get(desc)
         if variant is None or variant not in self.graphs:

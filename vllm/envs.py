@@ -271,6 +271,10 @@ if TYPE_CHECKING:
     VLLM_1CAT_DISABLE_QWEN35_MTP_DEFAULTS: bool = False
     VLLM_1CAT_ADAPTIVE_MTP: str = "auto"
     VLLM_1CAT_ADAPTIVE_MTP_MIN_K: int = 2
+    VLLM_SM70_AUTO_PROFILE: bool = True
+    VLLM_SM70_ADMISSION_MODE: Literal["enforce", "warn", "off"] = "enforce"
+    VLLM_SM70_UVA_EMBED_OFFLOAD: str = "auto"
+    VLLM_1CAT_DISABLE_STUDIO: bool = False
     VLLM_SM70_QUANT_BACKEND: Literal["auto", "marlin", "turbomind"] = "auto"
     VLLM_SM70_AWQ_TURBOMIND: bool = True
     VLLM_SM70_GPTQ_TURBOMIND: bool = False
@@ -414,6 +418,7 @@ if TYPE_CHECKING:
     VLLM_SM70_DFLASH2_FUSED_GDN_METADATA: bool = False
     VLLM_SM70_MTP4_SHARED_GDN_METADATA: bool = True
     VLLM_SM70_MTP4_FUSED_GDN_METADATA: bool = True
+    VLLM_SM70_MTP_HOT_NVFP4_VOCAB: int = 73728
     VLLM_SM70_DFLASH2_GDN_METADATA_SHADOW: bool = False
     VLLM_SM70_DFLASH2_GDN_SYNC_ASSERT: bool = False
     VLLM_SM70_DFLASH2_FUSED_GDN_VERIFY: bool = False
@@ -641,7 +646,12 @@ if TYPE_CHECKING:
     VLLM_V41_INLINE_DRAFTS: str = "0"
     VLLM_V41_LATE_GATHER: str = "0"
     VLLM_V41_LAZY_OUTPUT_IDS: str = "0"
+    VLLM_V41_ATTN_PF_V2: str = "1"
+    VLLM_V41_DSPARK_ADAPT: str = "0"
+    VLLM_V41_DSPARK_WIDTHS: str = ""
     VLLM_V41_LIVE_FILE: str | None = None
+    VLLM_V41_MOE_PF_V4: str = "1"
+    VLLM_V41_PP_PF_FP16: str = "1"
     VLLM_V41_LIVE_TABLE: str = "0"
     VLLM_V41_LL_AR: str = "0"
     VLLM_V41_MEMSNAP_DIR: str | None = None
@@ -1236,6 +1246,7 @@ if TYPE_CHECKING:
     VLLM_MULTI_STREAM_GEMM_TOKEN_THRESHOLD: int = 1024
     VLLM_COMPILE_CACHE_SAVE_FORMAT: Literal["binary", "unpacked"] = "binary"
     VLLM_USE_V2_MODEL_RUNNER: bool | None = None
+    VLLM_EXTENSIBLE_KV_CACHE: bool | None = None
     VLLM_PLE_CPU_OFFLOAD: bool = False
     VLLM_PLE_DISK_OFFLOAD: bool = False
     VLLM_PLE_DISK_OFFLOAD_NUM_THREADS: int = 0
@@ -3794,6 +3805,65 @@ environment_variables: dict[str, Callable[[], Any]] = {
         automatic_conditions=(),
         acceleration_paths=("MTP verifier",),
         user_visible=False,
+    ),
+    "VLLM_SM70_AUTO_PROFILE": env_var(
+        lambda: os.getenv("VLLM_SM70_AUTO_PROFILE", "1").strip().lower()
+        not in ("0", "false", "no", "off"),
+        description=(
+            "Enable automatic zero-environment-variable SM70 (Tesla V100) "
+            "optimal defaults for unset parameters. Explicit CLI flags and "
+            "environment variables always take precedence."
+        ),
+        category="configuration",
+        declared_default="True",
+        effective_default="True",
+        automatic_conditions=("SM70 CUDA device",),
+        acceleration_paths=("SM70 auto profile",),
+        user_visible=True,
+    ),
+    "VLLM_SM70_ADMISSION_MODE": env_var(
+        env_with_choices(
+            "VLLM_SM70_ADMISSION_MODE", "enforce", ["enforce", "warn", "off"]
+        ),
+        description=(
+            "Preflight hardware and memory admission mode on SM70: 'enforce' "
+            "fails fast before weight load on impossible VRAM/RAM/GPU layouts, "
+            "'warn' logs without aborting, 'off' disables admission checks."
+        ),
+        category="configuration",
+        declared_default="'enforce'",
+        effective_default="'enforce'",
+        automatic_conditions=("SM70 CUDA device",),
+        acceleration_paths=("SM70 preflight admission",),
+        user_visible=True,
+    ),
+    "VLLM_SM70_UVA_EMBED_OFFLOAD": env_var(
+        lambda: os.getenv("VLLM_SM70_UVA_EMBED_OFFLOAD", "auto").strip().lower(),
+        description=(
+            "Zero-copy UVA pinned-host offload policy for SM70 embed_tokens "
+            "('auto', '1'/'on', or '0'/'off') to free GPU VRAM for long KV "
+            "contexts on 16GB/32GB V100 cards."
+        ),
+        category="configuration",
+        declared_default="'auto'",
+        effective_default="'auto'",
+        automatic_conditions=("SM70 CUDA device",),
+        acceleration_paths=("SM70 UVA embedding offload",),
+        user_visible=True,
+    ),
+    "VLLM_1CAT_DISABLE_STUDIO": env_var(
+        lambda: os.getenv("VLLM_1CAT_DISABLE_STUDIO", "0").strip().lower()
+        in ("1", "true", "yes", "on"),
+        description=(
+            "Disable automatically launching companion 1Cat Studio when running "
+            "vllm serve directly."
+        ),
+        category="configuration",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=True,
     ),
     # Unified V100/SM70 quantized linear backend selector. "auto" resolves to
     # TurboMind for supported SM70 quant routes; only "marlin" forces Marlin.
@@ -6490,6 +6560,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
         effective_default="True",
         automatic_conditions=(),
         acceleration_paths=("Gated DeltaNet",),
+        user_visible=False,
+    ),
+    # Balanced hot-vocabulary size for SM70 NVFP4 MTP draft head (0 disables).
+    "VLLM_SM70_MTP_HOT_NVFP4_VOCAB": env_var(
+        lambda: int(os.getenv("VLLM_SM70_MTP_HOT_NVFP4_VOCAB", "73728")),
+        description=(
+            "Number of high-frequency vocabulary rows quantized into the SM70 "
+            "NVFP4 MTP draft head (73728 = 65536 core BPE + 8192 Chinese). "
+            "Set 0 to disable."
+        ),
+        category="configuration",
+        declared_default="73728",
+        effective_default="73728",
+        automatic_conditions=(),
+        acceleration_paths=("Speculative Decoding",),
         user_visible=False,
     ),
     # Debug-only oracle: materialize the legacy advanced-indexing contract and
@@ -9534,6 +9619,66 @@ environment_variables: dict[str, Callable[[], Any]] = {
         category="experimental",
         declared_default="'0'",
         effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_ATTN_PF_V2": env_var(
+        lambda: os.getenv("VLLM_V41_ATTN_PF_V2", "1"),
+        description=(
+            "DS-V4.1 SM70: enable register-resident KC=16 attn_paged_tok_v2 "
+            "prefill kernel."
+        ),
+        category="experimental",
+        declared_default="'1'",
+        effective_default="'1'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_DSPARK_ADAPT": env_var(
+        lambda: os.getenv("VLLM_V41_DSPARK_ADAPT", "0"),
+        description="DS-V4.1 PP: enable online Hazard adaptive DSpark width.",
+        category="experimental",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_DSPARK_WIDTHS": env_var(
+        lambda: os.getenv("VLLM_V41_DSPARK_WIDTHS", ""),
+        description=(
+            "DS-V4.1 PP: micro-batch DSpark draft widths (e.g. 1:5,4:4,8:3,16:2)."
+        ),
+        category="experimental",
+        declared_default="''",
+        effective_default="''",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_MOE_PF_V4": env_var(
+        lambda: os.getenv("VLLM_V41_MOE_PF_V4", "1"),
+        description=(
+            "DS-V4.1 SM70: enable fused BM=64 prefill MoE w13_swiglu + w2 kernels."
+        ),
+        category="experimental",
+        declared_default="'1'",
+        effective_default="'1'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_PP_PF_FP16": env_var(
+        lambda: os.getenv("VLLM_V41_PP_PF_FP16", "1"),
+        description=(
+            "DS-V4.1 PP: enable row-scaled FP16 hidden-state wire compression "
+            "for prefill."
+        ),
+        category="experimental",
+        declared_default="'1'",
+        effective_default="'1'",
         automatic_conditions=(),
         acceleration_paths=(),
         user_visible=False,
@@ -18890,6 +19035,22 @@ environment_variables: dict[str, Callable[[], Any]] = {
         acceleration_paths=(),
         user_visible=True,
     ),
+    # Flag to control CUDA VMM extensible KV cache post-warmup expansion.
+    "VLLM_EXTENSIBLE_KV_CACHE": env_var(
+        lambda: maybe_convert_bool(os.getenv("VLLM_EXTENSIBLE_KV_CACHE", None)),
+        description=(
+            "Enable CUDA VMM extensible KV cache post-warmup expansion to "
+            "reclaim unused post-capture VRAM into extra KV blocks without "
+            "CUDA graph recapture. Defaults to enabled on SM70 CUDA when "
+            "eligible."
+        ),
+        category="configuration",
+        declared_default="None",
+        effective_default="Enabled on SM70 CUDA when eligible",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=True,
+    ),
     # Run n-gram PLE lookup in a dedicated CPU offload worker. The initial
     # implementation supports ModelRunner V1/V2 and node-local MP DP/TP.
     "VLLM_PLE_CPU_OFFLOAD": env_var(
@@ -23195,7 +23356,12 @@ def compile_factors(kernel_config=None, *, vllm_config=None) -> dict[str, object
         "VLLM_V41_INLINE_DRAFTS",
         "VLLM_V41_LATE_GATHER",
         "VLLM_V41_LAZY_OUTPUT_IDS",
+        "VLLM_V41_ATTN_PF_V2",
+        "VLLM_V41_DSPARK_ADAPT",
+        "VLLM_V41_DSPARK_WIDTHS",
         "VLLM_V41_LIVE_FILE",
+        "VLLM_V41_MOE_PF_V4",
+        "VLLM_V41_PP_PF_FP16",
         "VLLM_V41_LIVE_TABLE",
         "VLLM_V41_LL_AR",
         "VLLM_V41_MEMSNAP_DIR",
@@ -23304,6 +23470,9 @@ def compile_factors(kernel_config=None, *, vllm_config=None) -> dict[str, object
         "VLLM_CI_USE_S3",
         "VLLM_MODEL_REDIRECT_PATH",
         "VLLM_HOST_IP",
+        # Credential; never affects compiled artifacts and must not be
+        # persisted in cache_key_factors.json.
+        "VLLM_API_KEY",
         "VLLM_FORCE_AOT_LOAD",
         "S3_ACCESS_KEY_ID",
         "S3_SECRET_ACCESS_KEY",
