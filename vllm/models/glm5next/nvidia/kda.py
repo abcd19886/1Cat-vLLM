@@ -15,6 +15,7 @@ from vllm.diagnostics import diagnostic_history
 from vllm.distributed import divide, get_tensor_model_parallel_rank
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
+from vllm.model_executor.layers.fla.ops.gdn_chunk_kernels import bind_kda_kernels
 from vllm.model_executor.layers.fla.ops.kda import (
     FusedRMSNormGated,
     chunk_kda_with_fused_gate,
@@ -316,6 +317,9 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         vllm_config.quant_config = None
         super().__init__(config, vllm_config, prefix)
         vllm_config.quant_config = saved_quant_config
+        # The chunked prefill path passes these kernels explicitly; bind them
+        # like the other KDA layers (Kimi linear, Bailing MoE v3) do.
+        self.chunk_kernels = bind_kda_kernels(vllm_config)
 
         # Linear-attention head config: read the flattened top-level fields when
         # present (new schema); fall back to the legacy linear_attn_config dict
@@ -512,9 +516,13 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         num_tokens = hidden_states.size(0)
         # One merged GEMM for q, k, v, b, f_a, g_a (replaces 6 separate GEMMs).
         weight = self.in_proj_qkvbfg_a.weight
+        # The exact native GEMV only beats cuBLAS at a single token (736 vs
+        # 629 GB/s on V100). At the 2..8-token verify batch cuBLAS is ~2x faster
+        # (74 vs 143 us per call, 34 calls per step), so those rows take the
+        # standard projection; both accumulate in FP32.
         use_sm70_exact_gemv = (
             self._use_sm70_exact_kda_gemv
-            and 1 <= num_tokens <= 8
+            and num_tokens == 1
             and hidden_states.dtype == torch.float16
             and weight.dtype == torch.float16
             and hidden_states.is_contiguous()
@@ -621,13 +629,17 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             core_attn_out=core_attn_out,
         )
         if core_output_dtype != hidden_states.dtype:
+            # Keep the recurrent output in FP32 until normalization. The
+            # CustomOp owner selects Triton when enabled and preserves an
+            # explicit disable instead of bypassing its captured dispatch.
             core_attn_out = self.o_norm(
                 core_attn_out,
                 g2,
                 out_dtype=hidden_states.dtype,
             )
             logger.info_once(
-                "SM70 GLM KDA keeps recurrent output in FP32 through RMSNorm."
+                "SM70 GLM KDA keeps recurrent output in FP32 through the "
+                "configured gated RMSNorm."
             )
         else:
             core_attn_out = self.o_norm(core_attn_out, g2)

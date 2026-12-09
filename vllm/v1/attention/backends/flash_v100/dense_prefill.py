@@ -29,23 +29,15 @@ _sm70_fa2_cu_seqlens_cache: dict[
 ] = {}
 
 
-_FP8_PREFILL_BRIDGE_PAGE_SIZE = 784
-_SM70_79T_CORE_QUERY_LEN = 8000
-_SM70_79T_MAX_QUERY_LEN = 8192
-# Native Q4096 specialization for 4096-token chunks; 4000..4095 are
-# leading-padded like Q8001..Q8191. Below 8192 keys the exact Split-D kernel is
-# faster, so the first chunks of a prompt keep it.
-_SM70_79T_Q4096_QUERY_LEN = 4096
-_SM70_79T_Q4096_MIN_QUERY_LEN = 4000
-_SM70_79T_Q4096_MIN_KV = 8192
-_SM70_79T_EXACT_QUERY_ALIGNMENT = 64
-_SM70_79T_KV_ALIGNMENT = 32
-_SM70_SPLITD_KV_ALIGNMENT = 32
 _fp8_prefill_bridge_workspaces: dict[
     tuple[int, int, int, int],
     tuple[torch.Tensor, torch.Tensor, torch.Tensor],
 ] = {}
 _fp8_prefill_bridge_tail_workspaces: dict[
+    tuple[int, int, torch.dtype, int, int],
+    tuple[torch.Tensor, torch.Tensor],
+] = {}
+_fp8_prefill_bridge_group_workspaces: dict[
     tuple[int, int, torch.dtype, int, int],
     tuple[torch.Tensor, torch.Tensor],
 ] = {}
@@ -83,6 +75,7 @@ def clear_flash_attn_v100_workspaces(config=None) -> None:
     _sm70_fa2_cu_seqlens_cache.clear()
     _fp8_prefill_bridge_workspaces.clear()
     _fp8_prefill_bridge_tail_workspaces.clear()
+    _fp8_prefill_bridge_group_workspaces.clear()
     _kv_layout._prefill_gather_dense_workspaces.clear()
     _prefill_dense_splitkv3_workspaces.clear()
     _prefill_dense_splitkv_workspaces.clear()
@@ -218,9 +211,9 @@ def _prefill_dense_splitkv_splits(
     """Split count for a prefix chunk; 1 keeps the unsplit kernel."""
     if (
         not _config.options().value("prefill_dense_splitkv3")
-        or max_seqlen_q >= _SM70_79T_Q4096_MIN_QUERY_LEN
-        or max_seqlen_q % _SM70_79T_EXACT_QUERY_ALIGNMENT
-        or max_seqlen_k % _SM70_SPLITD_KV_ALIGNMENT
+        or max_seqlen_q >= _config.SM70_79T_Q4096_MIN_QUERY_LEN
+        or max_seqlen_q % _config.SM70_79T_EXACT_QUERY_ALIGNMENT
+        or max_seqlen_k % _config.SM70_SPLITD_KV_ALIGNMENT
         or query.shape[0] != 1
         or _ops.get_sm70_splitd_d256_splitkv_op() is None
     ):
@@ -239,7 +232,7 @@ def _prefill_dense_splitkv_splits(
     if num_sms is None:
         num_sms = torch.cuda.get_device_properties(device_index).multi_processor_count
         _sm70_num_sms[device_index] = num_sms
-    tiles = max_seqlen_q // _SM70_79T_EXACT_QUERY_ALIGNMENT * int(query.shape[2])
+    tiles = max_seqlen_q // _config.SM70_79T_EXACT_QUERY_ALIGNMENT * int(query.shape[2])
     # Waves of CTAs that each cover 1/n of the prefix, plus the per-split
     # partial write and merge (fitted on V100 at 8K-110K keys).
     best, best_cost = 1, float("inf")
@@ -293,6 +286,10 @@ def _should_use_prefill_dense_splitkv3(
         and max_seqlen_q == query.shape[1]
         and max_seqlen_k >= _config.options().value("prefill_dense_splitkv3_min_kv")
         and max_seqlen_k > max_seqlen_q
+        and (
+            max_seqlen_k <= 262144
+            or _ops.get_sm70_d256_gqa_architecture_q4096_op() is None
+        )
         and not _routing.is_cuda_graph_capturing(query)
     )
 
@@ -300,8 +297,10 @@ def _should_use_prefill_dense_splitkv3(
 def _sm70_79t_q4096_eligible(max_seqlen_q: int, max_seqlen_k: int) -> bool:
     """Whether a chunk takes the native Q4096 architecture specialization."""
     return (
-        _SM70_79T_Q4096_MIN_QUERY_LEN <= max_seqlen_q <= _SM70_79T_Q4096_QUERY_LEN
-        and max_seqlen_k >= _SM70_79T_Q4096_MIN_KV
+        _config.SM70_79T_Q4096_MIN_QUERY_LEN
+        <= max_seqlen_q
+        <= _config.SM70_79T_Q4096_QUERY_LEN
+        and max_seqlen_k >= _config.SM70_79T_Q4096_MIN_KV
         and not _config.options().value("prefill_d256_gqa_v37")
         and _ops.get_sm70_d256_gqa_architecture_q4096_op() is not None
     )
@@ -328,11 +327,13 @@ def _should_use_prefill_d256_gqa_architecture(
     else:
         shape_allowed = (
             (
-                _SM70_79T_CORE_QUERY_LEN <= max_seqlen_q <= _SM70_79T_MAX_QUERY_LEN
+                _config.SM70_79T_CORE_QUERY_LEN
+                <= max_seqlen_q
+                <= _config.SM70_79T_MAX_QUERY_LEN
                 or _sm70_79t_q4096_eligible(max_seqlen_q, max_seqlen_k)
             )
             and max_seqlen_q <= max_seqlen_k <= 262144
-            and max_seqlen_k % _SM70_79T_KV_ALIGNMENT == 0
+            and max_seqlen_k % _config.SM70_79T_KV_ALIGNMENT == 0
         )
     return (
         _config.options().value("prefill_d256_gqa_arch_128k_experimental")
@@ -368,6 +369,14 @@ _sm70_prefill_profiled_workspaces: set[tuple[torch.device, int]] = set()
 
 
 def profile_sm70_prefill_workspace(query: torch.Tensor, num_kv_heads: int) -> None:
+    q_rows = int(query.shape[0])
+    in_q2048_band = 1024 <= q_rows <= 2048
+    in_q4096_band = (
+        _config.SM70_79T_Q4096_MIN_QUERY_LEN
+        <= q_rows
+        <= _config.SM70_79T_Q4096_QUERY_LEN
+    )
+    in_q8000_band = q_rows >= _config.SM70_79T_CORE_QUERY_LEN
     if (
         not _config.options().value("prefill_d256_gqa_arch_128k_experimental")
         or not _config.options().value("fa2_d256_prefill")
@@ -377,25 +386,28 @@ def profile_sm70_prefill_workspace(query: torch.Tensor, num_kv_heads: int) -> No
         or query.ndim != 3
         or query.shape[2] != 256
         or query.shape[1] != 6 * num_kv_heads
-        or query.shape[0] < _SM70_79T_Q4096_MIN_QUERY_LEN
-        or _SM70_79T_Q4096_QUERY_LEN < query.shape[0] < _SM70_79T_CORE_QUERY_LEN
+        or not (in_q2048_band or in_q4096_band or in_q8000_band)
         or not current_platform.is_device_capability(70)
         or torch.cuda.is_current_stream_capturing()
     ):
         return
-    if query.shape[0] <= _SM70_79T_Q4096_QUERY_LEN:
-        q_len = _SM70_79T_Q4096_QUERY_LEN
-    elif query.shape[0] == _SM70_79T_CORE_QUERY_LEN:
-        q_len = _SM70_79T_CORE_QUERY_LEN
+    if in_q2048_band:
+        q_len = 2048
+    elif in_q4096_band:
+        q_len = _config.SM70_79T_Q4096_QUERY_LEN
+    elif q_rows == _config.SM70_79T_CORE_QUERY_LEN:
+        q_len = _config.SM70_79T_CORE_QUERY_LEN
     else:
-        q_len = _SM70_79T_MAX_QUERY_LEN
+        q_len = _config.SM70_79T_MAX_QUERY_LEN
     cache_key = (query.device, q_len)
     profiled = workspace_cache("prefill_profiled", _sm70_prefill_profiled_workspaces)
     if cache_key in profiled:
         return
-    if q_len == _SM70_79T_Q4096_QUERY_LEN:
+    if q_len == 2048:
+        op = _ops.get_sm70_d256_gqa_architecture_q2048_op()
+    elif q_len == _config.SM70_79T_Q4096_QUERY_LEN:
         op = _ops.get_sm70_d256_gqa_architecture_q4096_op()
-    elif q_len == _SM70_79T_CORE_QUERY_LEN:
+    elif q_len == _config.SM70_79T_CORE_QUERY_LEN:
         op = _ops.get_sm70_d256_gqa_architecture_op()
     else:
         op = _ops.get_sm70_d256_gqa_architecture_q8192_op()
@@ -455,8 +467,8 @@ def _run_sm70_d256_gqa_79t_dispatch(
     work to the Q8000 core.
     """
     query_len = int(query.shape[1])
-    fringe_len = query_len - _SM70_79T_CORE_QUERY_LEN
-    if fringe_len < 0 or query_len > _SM70_79T_MAX_QUERY_LEN:
+    fringe_len = query_len - _config.SM70_79T_CORE_QUERY_LEN
+    if fringe_len < 0 or query_len > _config.SM70_79T_MAX_QUERY_LEN:
         raise ValueError(f"unsupported SM70 79T query length {query_len}")
     if fringe_len == 0:
         return _run_sm70_gqa_groups(
@@ -481,10 +493,10 @@ def _run_sm70_d256_gqa_79t_dispatch(
         True,
     )
 
-    fringe_kv_len = int(key.shape[1]) - _SM70_79T_CORE_QUERY_LEN
+    fringe_kv_len = int(key.shape[1]) - _config.SM70_79T_CORE_QUERY_LEN
     padded_fringe_len = (
-        _masks.cdiv_int(fringe_len, _SM70_79T_EXACT_QUERY_ALIGNMENT)
-        * _SM70_79T_EXACT_QUERY_ALIGNMENT
+        _masks.cdiv_int(fringe_len, _config.SM70_79T_EXACT_QUERY_ALIGNMENT)
+        * _config.SM70_79T_EXACT_QUERY_ALIGNMENT
     )
     if padded_fringe_len == fringe_len:
         fringe_query = query[:, :fringe_len]
@@ -515,7 +527,7 @@ def _run_sm70_d256_gqa_79t_dispatch(
 
 def _get_sm70_79t_q8192_padding_workspace(
     query: torch.Tensor,
-    padded_len: int = _SM70_79T_MAX_QUERY_LEN,
+    padded_len: int = _config.SM70_79T_MAX_QUERY_LEN,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     cache = workspace_cache(
         "sm70_79t_q8192_padding_workspaces", _sm70_79t_q8192_padding_workspaces
@@ -531,23 +543,26 @@ def _get_sm70_79t_q8192_padding_workspace(
     device_index = query.device.index
     if device_index is None:
         device_index = torch.accelerator.current_device_index()
-    stream_id = int(torch.cuda.current_stream(query.device).cuda_stream)
-    cache_key = (
-        device_index,
-        stream_id,
-        query.dtype,
+    # Keep a single high-water-mark flat pair per (device, dtype) instead of
+    # pinning separate 8192/4096/2048 x B buffers across streams.
+    cache_key = (device_index, query.dtype)
+    shape = (
         int(query.shape[0]),
+        int(padded_len),
         int(query.shape[2]),
         int(query.shape[3]),
-        padded_len,
     )
+    need = shape[0] * shape[1] * shape[2] * shape[3]
     workspace = cache.get(cache_key)
-    if workspace is None:
-        shape = (query.shape[0], padded_len, *query.shape[2:])
-        padded_query = torch.empty(shape, dtype=query.dtype, device=query.device)
-        workspace = padded_query, torch.empty_like(padded_query)
+    if workspace is None or workspace[0].numel() < need:
+        if not torch.cuda.is_current_stream_capturing():
+            cache.pop(cache_key, None)
+            workspace = None
+        padded_q_flat = torch.empty((need,), dtype=query.dtype, device=query.device)
+        padded_o_flat = torch.empty((need,), dtype=query.dtype, device=query.device)
+        workspace = (padded_q_flat, padded_o_flat)
         cache[cache_key] = workspace
-    return workspace
+    return workspace[0][:need].view(shape), workspace[1][:need].view(shape)
 
 
 def _run_sm70_d256_gqa_79t_q8192_dispatch(
@@ -561,9 +576,13 @@ def _run_sm70_d256_gqa_79t_q8192_dispatch(
 ) -> torch.Tensor:
     """Run Q8001..Q8192 through the native Q8192 specialization."""
     query_len = int(query.shape[1])
-    if not _SM70_79T_CORE_QUERY_LEN < query_len <= _SM70_79T_MAX_QUERY_LEN:
+    if (
+        not _config.SM70_79T_CORE_QUERY_LEN
+        < query_len
+        <= _config.SM70_79T_MAX_QUERY_LEN
+    ):
         raise ValueError(f"unsupported SM70 Q8192 dispatch length {query_len}")
-    if query_len == _SM70_79T_MAX_QUERY_LEN:
+    if query_len == _config.SM70_79T_MAX_QUERY_LEN:
         return _run_sm70_gqa_groups(
             architecture_q8192_op,
             query,
@@ -575,12 +594,12 @@ def _run_sm70_d256_gqa_79t_q8192_dispatch(
         )
 
     padded_query, padded_out = _get_sm70_79t_q8192_padding_workspace(query)
-    leading_padding = _SM70_79T_MAX_QUERY_LEN - query_len
+    leading_padding = _config.SM70_79T_MAX_QUERY_LEN - query_len
     # A scheduler can split the first chunk below 8192 while other requests
     # decode. If KV is also shorter, pad only future keys and shift the real
     # query slice back by the same amount. For original query i, the last
     # visible key remains KV - Q + i; padded keys are always masked out.
-    kv_padding = max(0, _SM70_79T_MAX_QUERY_LEN - int(key.shape[1]))
+    kv_padding = max(0, _config.SM70_79T_MAX_QUERY_LEN - int(key.shape[1]))
     if kv_padding:
         key = torch.nn.functional.pad(key, (0, 0, 0, 0, 0, kv_padding))
         value = torch.nn.functional.pad(value, (0, 0, 0, 0, 0, kv_padding))
@@ -615,16 +634,20 @@ def _run_sm70_d256_gqa_79t_q4096_dispatch(
     causal alignment of every real row; KV is at least 8192 keys here.
     """
     query_len = int(query.shape[1])
-    if not _SM70_79T_Q4096_MIN_QUERY_LEN <= query_len <= _SM70_79T_Q4096_QUERY_LEN:
+    if (
+        not _config.SM70_79T_Q4096_MIN_QUERY_LEN
+        <= query_len
+        <= _config.SM70_79T_Q4096_QUERY_LEN
+    ):
         raise ValueError(f"unsupported SM70 Q4096 dispatch length {query_len}")
-    if query_len == _SM70_79T_Q4096_QUERY_LEN:
+    if query_len == _config.SM70_79T_Q4096_QUERY_LEN:
         return _run_sm70_gqa_groups(
             architecture_q4096_op, query, key, value, out, softmax_scale, True
         )
     padded_query, padded_out = _get_sm70_79t_q8192_padding_workspace(
-        query, _SM70_79T_Q4096_QUERY_LEN
+        query, _config.SM70_79T_Q4096_QUERY_LEN
     )
-    leading_padding = _SM70_79T_Q4096_QUERY_LEN - query_len
+    leading_padding = _config.SM70_79T_Q4096_QUERY_LEN - query_len
     padded_query[:, :leading_padding].zero_()
     padded_query[:, leading_padding:].copy_(query)
     _run_sm70_gqa_groups(
@@ -640,7 +663,7 @@ def _run_sm70_d256_gqa_79t_q4096_dispatch(
     return out
 
 
-def try_sm70_fa2_d256_prefill(
+def fa2_d256_prefill_admitted(
     query: torch.Tensor,
     key: torch.Tensor,
     value: torch.Tensor,
@@ -652,13 +675,14 @@ def try_sm70_fa2_d256_prefill(
     softmax_scale: float,
     causal: bool,
     window_size: tuple[int, int],
-    out: torch.Tensor | None = None,
-    seqused_k: torch.Tensor | None = None,
-    block_table: torch.Tensor | None = None,
-) -> torch.Tensor | None:
+    out: torch.Tensor | None,
+    seqused_k: torch.Tensor | None,
+    block_table: torch.Tensor | None,
+) -> bool:
+    """Whether the exact SM70 D256 prefill kernels admit these inputs."""
     int32_max = torch.iinfo(torch.int32).max
     if not _config.options().value("fa2_d256_prefill"):
-        return None
+        return False
     if (
         query.device.type != "cuda"
         or query.dtype != torch.float16
@@ -681,16 +705,16 @@ def try_sm70_fa2_d256_prefill(
         or cu_seqlens_q.dtype != torch.int32
         or not cu_seqlens_q.is_contiguous()
     ):
-        return None
+        return False
     paged_kv = block_table is not None
     if max_seqlen_q < 1024:
         if paged_kv:
-            return None
+            return False
         if not _config.options().value("prefill_d256_gqa_v37"):
             # Short chunks over a long prefix take split-KV, or keep the
             # existing fallback.
             if _prefill_dense_splitkv_splits(query, max_seqlen_q, max_seqlen_k) < 2:
-                return None
+                return False
         elif not _should_use_prefill_d256_gqa_architecture(
             query,
             key,
@@ -700,7 +724,7 @@ def try_sm70_fa2_d256_prefill(
             softmax_scale=softmax_scale,
             architecture_op=_ops.get_sm70_d256_gqa_architecture_op(),
         ):
-            return None
+            return False
     if block_table is not None:
         if (
             seqused_k is None
@@ -715,7 +739,7 @@ def try_sm70_fa2_d256_prefill(
             or seqused_k.dtype != torch.int32
             or not seqused_k.is_contiguous()
         ):
-            return None
+            return False
     elif (
         cu_seqlens_k is None
         or seqused_k is not None
@@ -723,16 +747,50 @@ def try_sm70_fa2_d256_prefill(
         or cu_seqlens_k.dtype != torch.int32
         or not cu_seqlens_k.is_contiguous()
     ):
-        return None
+        return False
     device_index = query.device.index
     if device_index is None:
         device_index = torch.accelerator.current_device_index()
     device_capability = current_platform.get_device_capability(device_index)
-    if device_capability is None or (
+    return device_capability is not None and (
         device_capability.major,
         device_capability.minor,
-    ) != (7, 0):
+    ) == (7, 0)
+
+
+def try_sm70_fa2_d256_prefill(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    *,
+    cu_seqlens_q: torch.Tensor,
+    cu_seqlens_k: torch.Tensor | None,
+    max_seqlen_q: int,
+    max_seqlen_k: int,
+    softmax_scale: float,
+    causal: bool,
+    window_size: tuple[int, int],
+    out: torch.Tensor | None = None,
+    seqused_k: torch.Tensor | None = None,
+    block_table: torch.Tensor | None = None,
+) -> torch.Tensor | None:
+    if not fa2_d256_prefill_admitted(
+        query,
+        key,
+        value,
+        cu_seqlens_q=cu_seqlens_q,
+        cu_seqlens_k=cu_seqlens_k,
+        max_seqlen_q=max_seqlen_q,
+        max_seqlen_k=max_seqlen_k,
+        softmax_scale=softmax_scale,
+        causal=causal,
+        window_size=window_size,
+        out=out,
+        seqused_k=seqused_k,
+        block_table=block_table,
+    ):
         return None
+    paged_kv = block_table is not None
 
     splitd_ops, splitd_eligible = _splitd_admission(
         query, paged_kv, max_seqlen_q, max_seqlen_k
@@ -834,8 +892,8 @@ def try_sm70_fa2_d256_prefill(
                         )
                 if (
                     splitd_result is None
-                    and max_seqlen_q % _SM70_79T_EXACT_QUERY_ALIGNMENT == 0
-                    and max_seqlen_k % _SM70_SPLITD_KV_ALIGNMENT == 0
+                    and max_seqlen_q % _config.SM70_79T_EXACT_QUERY_ALIGNMENT == 0
+                    and max_seqlen_k % _config.SM70_SPLITD_KV_ALIGNMENT == 0
                 ):
                     splitd_result = dense_op(
                         query, key, value, splitd_out, softmax_scale, True
@@ -855,6 +913,7 @@ def profile_sm70_long_prefix_workspaces(
     max_model_len: int | None,
     kv_block_size: int | None,
     fp8_bridge: bool,
+    fp8_bridge_plan: _config.Fp8BridgeWorkspacePlan | None = None,
 ) -> None:
     """Reserve the long-prefix prefill workspaces during memory profiling.
 
@@ -870,7 +929,6 @@ def profile_sm70_long_prefix_workspaces(
         or query.dtype != torch.float16
         or query.ndim != 3
         or query.shape[2] != 256
-        or query.shape[1] != 6 * num_kv_heads
         or not max_model_len
         or not kv_block_size
         or not current_platform.is_device_capability(70)
@@ -878,31 +936,35 @@ def profile_sm70_long_prefix_workspaces(
     ):
         return
     profiled = workspace_cache("prefill_profiled", _sm70_prefill_profiled_workspaces)
-    if fp8_bridge:
-        blocks = _masks.cdiv_int(
-            _masks.cdiv_int(max_model_len, kv_block_size) * kv_block_size,
-            _FP8_PREFILL_BRIDGE_PAGE_SIZE,
-        )
-        cache_key = (query.device, "fp8_bridge", blocks)
-        if cache_key not in profiled:
-            layout = torch.empty(
-                (1, 1, num_kv_heads, 256), dtype=torch.uint8, device=query.device
-            )
-            if get_fp8_prefill_bridge_workspace(layout, blocks) is not None:
-                profiled.add(cache_key)
-                logger.info_once(
-                    "SM70 FP8 prefill bridge workspace for %d prefix tokens "
-                    "included in memory profiling.",
-                    blocks * _FP8_PREFILL_BRIDGE_PAGE_SIZE,
-                )
     chunk = int(query.shape[0])
     padded = _masks.cdiv_int(chunk, 64) * 64
-    if fp8_bridge and padded != chunk:
-        cache_key = (query.device, "fp8_bridge_tail", padded)
-        if cache_key not in profiled:
-            shaped = query.new_empty((1, chunk, query.shape[1], 256))
-            if get_fp8_prefill_bridge_tail_workspace(shaped, padded) is not None:
-                profiled.add(cache_key)
+    if fp8_bridge:
+        if fp8_bridge_plan is not None:
+            profile_fp8_prefill_bridge_workspace(query, num_kv_heads, fp8_bridge_plan)
+        else:
+            # Explicit groups and independent legacy callers do not have an
+            # automatic plan. Preserve their full-context profiling reservation.
+            blocks = _masks.cdiv_int(
+                _masks.cdiv_int(max_model_len, kv_block_size) * kv_block_size,
+                _config.FP8_PREFILL_BRIDGE_PAGE_SIZE,
+            )
+            layout = torch.empty(
+                (0, kv_block_size, num_kv_heads, 256),
+                dtype=torch.uint8,
+                device=query.device,
+            )
+            if (
+                get_fp8_prefill_bridge_workspace(layout, blocks, max_blocks=blocks)
+                is not None
+                and padded != chunk
+            ):
+                get_fp8_prefill_bridge_tail_workspace(
+                    query.unsqueeze(0), padded, max_query_len=padded
+                )
+    # The split-KV specializations below require GQA=6. The conversion bridge
+    # supports other head ratios and must be reserved before this restriction.
+    if query.shape[1] != 6 * num_kv_heads:
+        return
     if (
         fp8_bridge
         and num_kv_heads == 1
@@ -937,9 +999,50 @@ def profile_sm70_long_prefix_workspaces(
                 )
 
 
+def profile_fp8_prefill_bridge_workspace(
+    query: torch.Tensor,
+    num_kv_heads: int,
+    plan: _config.Fp8BridgeWorkspacePlan | None,
+) -> None:
+    """Expose the selected conversion/scratch envelope to KV memory profiling."""
+    if plan is None or plan.head_groups == 0 or not query.is_cuda:
+        return
+    groups = plan.head_groups
+    group_query = query.unsqueeze(0)[:, :, : query.shape[1] // groups]
+    key = torch.empty(
+        (
+            0,
+            _config.FP8_PREFILL_BRIDGE_PAGE_SIZE,
+            num_kv_heads // groups,
+            query.shape[2],
+        ),
+        dtype=torch.uint8,
+        device=query.device,
+    )
+    blocks = plan.max_kv_tokens // _config.FP8_PREFILL_BRIDGE_PAGE_SIZE
+    if get_fp8_prefill_bridge_workspace(key, blocks, max_blocks=blocks) is None:
+        return
+    padded_query_len = (plan.max_query_tokens + 63) // 64 * 64
+    if (
+        get_fp8_prefill_bridge_tail_workspace(
+            group_query, padded_query_len, max_query_len=padded_query_len
+        )
+        is None
+    ):
+        return
+    if groups > 1:
+        get_fp8_prefill_bridge_tail_workspace(
+            group_query,
+            plan.max_query_tokens,
+            max_query_len=plan.max_query_tokens,
+            group_scratch=True,
+        )
+
+
 def get_fp8_prefill_bridge_workspace(
     key_cache: torch.Tensor,
     required_blocks: int,
+    max_blocks: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
     cache = workspace_cache(
         "fp8_prefill_bridge_workspaces", _fp8_prefill_bridge_workspaces
@@ -974,9 +1077,12 @@ def get_fp8_prefill_bridge_workspace(
 
     previous_capacity = workspace[0].shape[0] if workspace is not None else 0
     capacity = max(required_blocks, previous_capacity * 2)
+    if max_blocks is not None:
+        # Do not reserve more pages than the full input block table addresses.
+        capacity = min(capacity, max(required_blocks, int(max_blocks)))
     shape = (
         capacity,
-        _FP8_PREFILL_BRIDGE_PAGE_SIZE,
+        _config.FP8_PREFILL_BRIDGE_PAGE_SIZE,
         key_cache.shape[2],
         key_cache.shape[3],
     )
@@ -1019,9 +1125,17 @@ def get_fp8_prefill_bridge_workspace(
 def get_fp8_prefill_bridge_tail_workspace(
     query: torch.Tensor,
     padded_query_len: int,
+    *,
+    max_query_len: int | None = None,
+    group_scratch: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
     cache = workspace_cache(
-        "fp8_prefill_bridge_tail_workspaces", _fp8_prefill_bridge_tail_workspaces
+        "fp8_prefill_bridge_group_workspaces"
+        if group_scratch
+        else "fp8_prefill_bridge_tail_workspaces",
+        _fp8_prefill_bridge_group_workspaces
+        if group_scratch
+        else _fp8_prefill_bridge_tail_workspaces,
     )
     device_index = (
         query.device.index
@@ -1051,6 +1165,8 @@ def get_fp8_prefill_bridge_tail_workspace(
 
     previous_capacity = workspace[0].shape[1] if workspace is not None else 0
     capacity = max(padded_query_len, previous_capacity * 2)
+    if max_query_len is not None:
+        capacity = min(capacity, max(padded_query_len, max_query_len))
     shape = (1, capacity, query.shape[2], query.shape[3])
 
     def _allocate() -> tuple[torch.Tensor, ...]:
@@ -1191,7 +1307,13 @@ def flash_v100_dense_prefill(
 
 
 def flash_v100_dense_prefill_lse_available() -> bool:
-    return _ops.get_flash_dense_forward() is not None
+    # MLA prefill backend selection can run while the model is being built,
+    # before the worker has bound its Flash-V100 resources, and resolving the
+    # bound op then raises. Availability only needs the op to exist.
+    try:
+        return _ops.get_flash_dense_forward() is not None
+    except RuntimeError:
+        return _ops._flash_attn_forward_lse is not None
 
 
 def flash_v100_dense_prefill_lse(
@@ -1362,9 +1484,167 @@ LEGACY_ALIASES = {
 }
 
 
+def _run_sm70_27b_v3_padded(
+    op: Callable[..., torch.Tensor],
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    out: torch.Tensor,
+    softmax_scale: float,
+    q_target: int,
+) -> torch.Tensor:
+    q_len = int(query.shape[1])
+    kv_len = int(key.shape[1])
+    kv_pad = (32 - (kv_len % 32)) % 32
+    if q_len == q_target and kv_pad == 0:
+        return _run_sm70_gqa_groups(op, query, key, value, out, softmax_scale, True)
+    lead_pad = q_target - q_len - kv_pad
+    assert lead_pad >= 0
+    padded_q, padded_out = _get_sm70_79t_q8192_padding_workspace(query, q_target)
+    if lead_pad > 0:
+        padded_q[:, :lead_pad].zero_()
+    padded_q[:, lead_pad : lead_pad + q_len].copy_(query)
+    if kv_pad > 0:
+        padded_q[:, lead_pad + q_len :].zero_()
+        key = torch.nn.functional.pad(key, (0, 0, 0, 0, 0, kv_pad))
+        value = torch.nn.functional.pad(value, (0, 0, 0, 0, 0, kv_pad))
+    _run_sm70_gqa_groups(op, padded_q, key, value, padded_out, softmax_scale, True)
+    out.copy_(padded_out[:, lead_pad : lead_pad + q_len])
+    return out
+
+
+def _try_sm70_27b_v3_architecture(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    splitd_out: torch.Tensor,
+    max_seqlen_q: int,
+    max_seqlen_k: int,
+    softmax_scale: float,
+    dense_op: Callable[..., torch.Tensor],
+) -> torch.Tensor | None:
+    """Route extended 1024..4096 tail chunks and odd-KV shapes through native
+    Q4096 / Q2048 79T specializations without disturbing existing Q4000..Q4096
+    32-aligned dispatch and route telemetry."""
+    if (
+        _config.options().value("prefill_d256_gqa_v37")
+        or not _config.options().value("prefill_d256_gqa_arch_128k_experimental")
+        or _routing.is_cuda_graph_capturing(query)
+        or query.ndim != 4
+        or key.ndim != 4
+        or query.shape[0] <= 0
+        or query.shape[1] != max_seqlen_q
+        or key.shape[0] != query.shape[0]
+        or key.shape[1] != max_seqlen_k
+        or query.shape[3] != 256
+        or key.shape[3] != 256
+        or key.shape[2] <= 0
+        or query.shape[2] != 6 * key.shape[2]
+        or value.shape != key.shape
+        or query.dtype != torch.float16
+        or key.dtype != torch.float16
+        or value.dtype != torch.float16
+        or not (query.is_contiguous() and key.is_contiguous() and value.is_contiguous())
+        or abs(softmax_scale - 0.0625) > 1.0e-8
+        or max_seqlen_k < 8192
+        or max_seqlen_k > 262144
+        or max_seqlen_q < 1024
+        or max_seqlen_q > 4096
+        or max_seqlen_q > max_seqlen_k
+    ):
+        return None
+    kv_pad = (32 - (max_seqlen_k % 32)) % 32
+    if max_seqlen_k + kv_pad > 262144:
+        return None
+    # Standard Q4000..Q4096 with 32-aligned KV is handled by the normal
+    # Q4096 path right below so route telemetry stays identical.
+    if max_seqlen_q >= _config.SM70_79T_Q4096_MIN_QUERY_LEN and kv_pad == 0:
+        return None
+
+    q4096_op = _ops.get_sm70_d256_gqa_architecture_q4096_op()
+    q2048_op = _ops.get_sm70_d256_gqa_architecture_q2048_op()
+
+    try:
+        # Case 1: Large tail Q in [2944..4096] (or odd-KV Q in [4000..4096-kv_pad])
+        if (
+            q4096_op is not None
+            and max_seqlen_q >= 2944
+            and max_seqlen_q + kv_pad <= 4096
+        ):
+            return _run_sm70_27b_v3_padded(
+                q4096_op, query, key, value, splitd_out, softmax_scale, 4096
+            )
+
+        # Case 2: Medium tail Q in [1024..2048 - kv_pad] -> native Q2048
+        if q2048_op is not None and max_seqlen_q + kv_pad <= 2048:
+            return _run_sm70_27b_v3_padded(
+                q2048_op, query, key, value, splitd_out, softmax_scale, 2048
+            )
+
+        # Case 3: Upper-medium tail Q in [2049..2943] (or odd-KV Q near 2048/4096)
+        # Bottom core_q=(2048-kv_pad) via native Q2048 + top fringe via splitkv/dense.
+        if q2048_op is not None:
+            core_q = 2048 - kv_pad
+            fringe_q = max_seqlen_q - core_q
+            fringe_kv = max_seqlen_k - core_q  # Guaranteed multiple of 32.
+            if fringe_q > 0 and fringe_kv >= fringe_q and (fringe_kv % 32) == 0:
+                _run_sm70_27b_v3_padded(
+                    q2048_op,
+                    query[:, fringe_q:].contiguous(),
+                    key,
+                    value,
+                    splitd_out[:, fringe_q:],
+                    softmax_scale,
+                    2048,
+                )
+                padded_fringe = ((fringe_q + 63) // 64) * 64
+                if padded_fringe == fringe_q:
+                    fq = query[:, :fringe_q].contiguous()
+                    fout_view = splitd_out[:, :fringe_q]
+                    fout = (
+                        fout_view if fout_view.is_contiguous() else torch.empty_like(fq)
+                    )
+                    fpref = 0
+                else:
+                    fq = torch.zeros(
+                        (query.shape[0], padded_fringe, *query.shape[2:]),
+                        dtype=query.dtype,
+                        device=query.device,
+                    )
+                    fpref = padded_fringe - fringe_q
+                    fq[:, fpref:].copy_(query[:, :fringe_q])
+                    fout_view = splitd_out[:, :fringe_q]
+                    fout = torch.empty_like(fq)
+                fk = key[:, :fringe_kv].contiguous()
+                fv = value[:, :fringe_kv].contiguous()
+                res = _try_prefill_dense_splitkv(
+                    fq, fk, fv, fout, padded_fringe, fringe_kv, softmax_scale
+                )
+                if res is None:
+                    dense_op(fq, fk, fv, fout, softmax_scale, True)
+                if fpref or fout is not fout_view:
+                    fout_view.copy_(fout[:, fpref:])
+                return splitd_out
+    except torch.OutOfMemoryError:
+        return None
+    return None
+
+
 def _try_dense_architecture(
     query, key, value, splitd_out, max_seqlen_q, max_seqlen_k, softmax_scale, dense_op
 ):
+    v3_result = _try_sm70_27b_v3_architecture(
+        query,
+        key,
+        value,
+        splitd_out,
+        max_seqlen_q,
+        max_seqlen_k,
+        softmax_scale,
+        dense_op,
+    )
+    if v3_result is not None:
+        return v3_result
     splitd_result = None
     architecture_op = (
         _ops.get_sm70_d256_gqa_architecture_op()
@@ -1375,7 +1655,7 @@ def _try_dense_architecture(
         _ops.get_sm70_d256_gqa_architecture_q8192_op()
         if architecture_op is not None
         and not _config.options().value("prefill_d256_gqa_v37")
-        and max_seqlen_q > _SM70_79T_CORE_QUERY_LEN
+        and max_seqlen_q > _config.SM70_79T_CORE_QUERY_LEN
         else None
     )
     architecture_q4096_op = (
@@ -1424,8 +1704,8 @@ def _try_dense_architecture(
                     architecture_q8192_op=architecture_q8192_op,
                 )
             elif (
-                max_seqlen_q == _SM70_79T_CORE_QUERY_LEN
-                or max_seqlen_k % _SM70_SPLITD_KV_ALIGNMENT == 0
+                max_seqlen_q == _config.SM70_79T_CORE_QUERY_LEN
+                or max_seqlen_k % _config.SM70_SPLITD_KV_ALIGNMENT == 0
             ):
                 splitd_result = _run_sm70_d256_gqa_79t_dispatch(
                     query,
@@ -1482,20 +1762,20 @@ def _try_dense_architecture(
                             "prefill_dense_d256_gqa_79t_fp32_q4096"
                         ].name
                     )
-                    if max_seqlen_q < _SM70_79T_Q4096_QUERY_LEN:
+                    if max_seqlen_q < _config.SM70_79T_Q4096_QUERY_LEN:
                         _routing.record_route(
                             _routing.ROUTE_SPECS[
                                 "prefill_dense_d256_gqa_79t_fp32_q4096_pad"
                             ].name
                         )
-                elif max_seqlen_q > _SM70_79T_CORE_QUERY_LEN:
+                elif max_seqlen_q > _config.SM70_79T_CORE_QUERY_LEN:
                     if architecture_q8192_op is not None:
                         _routing.record_route(
                             _routing.ROUTE_SPECS[
                                 "prefill_dense_d256_gqa_79t_fp32_q8192"
                             ].name
                         )
-                        if max_seqlen_q < _SM70_79T_MAX_QUERY_LEN:
+                        if max_seqlen_q < _config.SM70_79T_MAX_QUERY_LEN:
                             _routing.record_route(
                                 _routing.ROUTE_SPECS[
                                     "prefill_dense_d256_gqa_79t_fp32_q8192_pad"
@@ -1515,16 +1795,19 @@ def _splitd_admission(query, paged_kv, max_seqlen_q, max_seqlen_k):
     q8000_core_dispatch_eligible = not paged_kv and (
         (
             not _config.options().value("prefill_d256_gqa_v37")
-            and _SM70_79T_CORE_QUERY_LEN <= max_seqlen_q <= _SM70_79T_MAX_QUERY_LEN
+            and _config.SM70_79T_CORE_QUERY_LEN
+            <= max_seqlen_q
+            <= _config.SM70_79T_MAX_QUERY_LEN
         )
         or _sm70_79t_q4096_eligible(max_seqlen_q, max_seqlen_k)
     )
     architecture_kv_eligible = (
-        q8000_core_dispatch_eligible and max_seqlen_k % _SM70_79T_KV_ALIGNMENT == 0
+        q8000_core_dispatch_eligible
+        and max_seqlen_k % _config.SM70_79T_KV_ALIGNMENT == 0
     )
     exact_splitd_shape_eligible = (
-        max_seqlen_q % _SM70_79T_EXACT_QUERY_ALIGNMENT == 0
-        and max_seqlen_k % _SM70_SPLITD_KV_ALIGNMENT == 0
+        max_seqlen_q % _config.SM70_79T_EXACT_QUERY_ALIGNMENT == 0
+        and max_seqlen_k % _config.SM70_SPLITD_KV_ALIGNMENT == 0
     )
     splitd_eligible = (
         splitd_ops is not None

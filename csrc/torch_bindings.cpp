@@ -120,6 +120,17 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       ", Tensor? oscale, int ofmt, Tensor? gz, Tensor? gw, float geps, Tensor"
       "(i!)? gscr, bool local_schedule=False) -> ()");
   ops.impl("sm70_hcx_out", torch::kCUDA, &sm70_hcx_out);
+  ops.def("sm70_hcx_init_sentinel_ar(int ar_ptr, int num_bytes) -> ()",
+          &sm70_hcx_init_sentinel_ar);
+  ops.def(
+      "sm70_hcx_h2048_1hop_out(Tensor p0, Tensor? p1, Tensor res, Tensor inj, "
+      "Tensor nw, float eps, Tensor wd_q8, Tensor wd_sc, Tensor wu_q8, "
+      "Tensor wu_sc, Tensor(a!) res_out, Tensor(b!) blk_out, "
+      "Tensor(c!) inj_out, Tensor(d!) sq, Tensor(e!) dpart, Tensor(f!) bar, "
+      "Tensor(g!) seq, int[] ar, int[] lora, int[] hb, int rank, Tensor? ox, "
+      "Tensor? ocodes, Tensor? oscale, int ofmt, bool ar_prepushed=False) -> "
+      "()");
+  ops.impl("sm70_hcx_h2048_1hop_out", torch::kCUDA, &sm70_hcx_h2048_1hop_out);
   ops.def(
       "sm70_dmv13_out(Tensor x, Tensor[] codes, Tensor[] high, Tensor[] scale, "
       "Tensor(a!)[] out, int[] fmt, int[] n, int K, int split, int warps, "
@@ -200,12 +211,14 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "Tensor up) -> ()");
   ops.impl("gguf_iq3_gated_sm70_out", torch::kCUDA, &gguf_iq3_gated_sm70_out);
 #endif
+#ifdef VLLM_REGISTER_DEEPGEMM_MOE_OPS
   ops.def(
       "persistent_masked_m_silu_mul_quant(Tensor input, Tensor counts, Tensor! "
       "y_q, Tensor! y_s,"
       "bool use_ue8m0) -> ()");
   ops.impl("persistent_masked_m_silu_mul_quant", torch::kCUDA,
            &persistent_masked_m_silu_mul_quant);
+#endif
 
   ops.def("weak_ref_tensor(Tensor input) -> Tensor");
   ops.impl("weak_ref_tensor", torch::kCUDA, &weak_ref_tensor);
@@ -216,12 +229,13 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
 
   ops.def(
       "ple_disk_gather_u8(Tensor ids, Tensor pointers, int shard_size, "
-      "int num_rows, int row_bytes, Tensor(a!) out) -> ()");
+      "int num_rows, int row_bytes, Tensor(a!) out, "
+      "int prefetch_window_bytes=0) -> ()");
   ops.impl("ple_disk_gather_u8", torch::kCPU, &ple_disk_gather_u8);
   ops.def(
       "ple_disk_cached_gather_u8(Tensor ids, Tensor pointers, int shard_size, "
       "int num_rows, int row_bytes, Tensor(a!) out, Tensor(b!) cache_ids, "
-      "Tensor(c!) cache_rows) -> ()");
+      "Tensor(c!) cache_rows, int prefetch_window_bytes=0) -> ()");
   ops.impl("ple_disk_cached_gather_u8", torch::kCPU,
            &ple_disk_cached_gather_u8);
 
@@ -239,6 +253,9 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
   ops.impl("ple_fast_lane_stats", &ple_fast_lane_stats);
   ops.def("ple_fast_lane_stop(int handle) -> ()");
   ops.impl("ple_fast_lane_stop", &ple_fast_lane_stop);
+  ops.def("ple_fast_lane_publish_seq(Tensor request, int seq) -> ()");
+  ops.impl("ple_fast_lane_publish_seq", torch::kCPU,
+           &ple_fast_lane_publish_seq);
   // GGUF -> dense_mv (dmv13) decode+pack on the host (startup weight prep).
   ops.def(
       "gguf_dmv13_decode_pack(Tensor raw, int gtype, int num_threads) -> "
@@ -253,9 +270,11 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
   ops.impl("silu_and_mul", torch::kCUDA, &silu_and_mul);
 #endif
 
+#ifdef VLLM_REGISTER_DEEPGEMM_MOE_OPS
   ops.def(
       "silu_and_mul_quant(Tensor! result, Tensor input, Tensor scale) -> ()");
   ops.impl("silu_and_mul_quant", torch::kCUDA, &silu_and_mul_quant);
+#endif
 
   // Fused SiLU+Mul + per-block quantization
   ops.def(
@@ -720,6 +739,18 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "packed, Tensor weight, int tile, int warps) -> ()");
   ops.impl("sm70_dflash2_fp16_dispatch_out", torch::kCUDA,
            &sm70_dflash2_fp16_dispatch_out);
+  ops.def(
+      "sm70_fp16_candidate_scores_out(Tensor(a!) scores, Tensor input, "
+      "Tensor weight, Tensor ids, bool tiled_multirow=False) -> ()");
+  ops.impl("sm70_fp16_candidate_scores_out", torch::kCUDA,
+           &sm70_fp16_candidate_scores_out);
+  ops.def(
+      "sm70_fp16_masked_head_out(Tensor(a!) scores, Tensor input, "
+      "Tensor weight, Tensor certified, bool tiled_multirow=False) -> ()");
+  ops.impl("sm70_fp16_masked_head_out", torch::kCUDA,
+           &sm70_fp16_masked_head_out);
+  ops.def("sm70_fp16_head_vocab_revision() -> int",
+          []() -> int64_t { return 5; });
 
   ops.def(
       "fp8_qpn8_prepare_sm70(Tensor qweight, Tensor scales, str? "
@@ -765,6 +796,8 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "()");
   ops.impl("fp8_qpn8_gemm_ba_split_sm70_out", torch::kCUDA,
            vllm::sm70::with_policy(&fp8_qpn8_gemm_ba_split_sm70_out));
+  ops.def("fp8_qpn8_ba_split_geometry_revision() -> int",
+          []() -> int64_t { return 1; });
 
   ops.def(
       "fp8_qpn8_dispatch_ba_split_sm70_out(Tensor(a!) qkv_out, Tensor(b!) "
@@ -775,6 +808,15 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "-> ()");
   ops.impl("fp8_qpn8_dispatch_ba_split_sm70_out", torch::kCUDA,
            vllm::sm70::with_policy(&fp8_qpn8_dispatch_ba_split_sm70_out));
+  // Capability-bearing alias keeps source overlays on older wheels padded.
+  ops.def(
+      "fp8_qpn8_dispatch_ba_masked_sm70_out(Tensor(a!) qkv_out, Tensor(b!) "
+      "z_out, Tensor(c!) b_out, Tensor(d!) a_out, Tensor(e!) qkvz_staging, "
+      "Tensor(f!) ba_staging, int dense_weight_ptr, Tensor input, Tensor "
+      "codes, Tensor group_scales, Tensor ba_weight, str? native_policy=None "
+      ") -> ()");
+  ops.impl("fp8_qpn8_dispatch_ba_masked_sm70_out", torch::kCUDA,
+           vllm::sm70::with_policy(&fp8_qpn8_dispatch_ba_masked_sm70_out));
 
   ops.def(
       "fp8_qpn8_gated_pair_sm70_out(Tensor(a!) out, Tensor input, "
@@ -785,6 +827,13 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
            vllm::sm70::with_policy(&fp8_qpn8_gated_pair_sm70_out));
 
   ops.def(
+      "fp8_qpn8_block_native_sm70_out(Tensor(a!) out, Tensor input, "
+      "Tensor codes, Tensor group_scales, int split_k, int k_unroll, "
+      "bool packed_input, bool gated, str? native_policy=None ) -> ()");
+  ops.impl("fp8_qpn8_block_native_sm70_out", torch::kCUDA,
+           vllm::sm70::with_policy(&fp8_qpn8_block_native_sm70_out));
+
+  ops.def(
       "fp8_qpn8_hc_dispatch_sm70_out(Tensor(a!) block_out, Tensor(b!) "
       "injection_out, Tensor(c!) down_staging, Tensor(d!) lora_staging, "
       "Tensor(e!) gate_staging, Tensor(f!) partials, int dense_weight_ptr, "
@@ -792,6 +841,18 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "Tensor up_scales, str? native_policy=None ) -> ()");
   ops.impl("fp8_qpn8_hc_dispatch_sm70_out", torch::kCUDA,
            vllm::sm70::with_policy(&fp8_qpn8_hc_dispatch_sm70_out));
+
+  ops.def(
+      "int4_qpn4_prepare_sm70(Tensor qweight, Tensor scales, str? "
+      "native_policy=None ) -> Tensor[]");
+  ops.impl("int4_qpn4_prepare_sm70", torch::kCUDA,
+           vllm::sm70::with_policy(&int4_qpn4_prepare_sm70));
+
+  ops.def(
+      "int4_qpn4_gemm_sm70_out(Tensor(a!) out, Tensor input, Tensor codes, "
+      "Tensor group_scales, int split_k, str? native_policy=None ) -> ()");
+  ops.impl("int4_qpn4_gemm_sm70_out", torch::kCUDA,
+           vllm::sm70::with_policy(&int4_qpn4_gemm_sm70_out));
 
   ops.def(
       "nvfp4_qpn4_prepare_sm70(Tensor qweight, Tensor scales, str? "
@@ -843,6 +904,7 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
   ops.impl("fp8_gemm_sm70_prescaled_m1_out", torch::kCUDA,
            vllm::sm70::with_policy(&fp8_gemm_sm70_prescaled_m1_out));
 
+  ops.def("nvfp4_qpn2_max_rows_sm70() -> int", &nvfp4_qpn2_max_rows_sm70);
   ops.def(
       "nvfp4_qpn2_prepare_sm70(Tensor weight_packed, Tensor weight_scale, "
       "str? native_policy=None ) -> "
@@ -904,6 +966,22 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "Tensor(a!) y_slots, bool x_slot_major, int num_tokens, int splitk, "
       "int nacc, int scale_mode) -> ()");
   ops.impl("skinny_moe_qpn_sm70", torch::kCUDA, &skinny_moe_qpn_sm70);
+
+  // swiglu_limit: SwiGLU limit (gemm1_clamp_limit); <= 0 means none.
+  ops.def(
+      "skinny_moe_qpn_prefill_sm70(Tensor(a!) output, Tensor x, "
+      "Tensor topk_ids, Tensor topk_weights, Tensor w1_codes, "
+      "Tensor w1_scales, Tensor g1, Tensor w2_codes, Tensor w2_scales, "
+      "Tensor g2, Tensor(b!) ws_counts, Tensor(c!) ws_offsets, "
+      "Tensor(d!) ws_cursors, Tensor(e!) ws_sorted_tok, "
+      "Tensor(f!) ws_sorted_wt, Tensor(g!) ws_tile_exp, "
+      "Tensor(h!) ws_tile_start, Tensor(i!) ws_tile_count, "
+      "Tensor(j!) ws_num_tiles, Tensor(k!) ws_act, "
+      "Tensor(l!) ws_accum_f32, int scale_mode, "
+      "Tensor? shared_out=None, Tensor? shared_gate_logits=None, "
+      "bool scale_0125=False, float swiglu_limit=0.0) -> ()");
+  ops.impl("skinny_moe_qpn_prefill_sm70", torch::kCUDA,
+           &skinny_moe_qpn_prefill_sm70);
 
   ops.def(
       "nvfp4_qpn2_gated_sm70_out(Tensor(a!) out, Tensor input, Tensor codes, "
@@ -1155,6 +1233,12 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "native_policy=None ) -> int");
   ops.impl("sm70_gemm_export_cache", torch::kCUDA,
            vllm::sm70::with_policy(&sm70_gemm_export_cache));
+
+  ops.def(
+      "sm70_gemm_freeze_tuning(Tensor device_hint, str? "
+      "native_policy=None ) -> int");
+  ops.impl("sm70_gemm_freeze_tuning", torch::kCUDA,
+           vllm::sm70::with_policy(&sm70_gemm_freeze_tuning));
 
   ops.def(
       "awq_moe_build_strided_ptrs(Tensor tm_weights, Tensor tm_scales, "
@@ -1645,6 +1729,12 @@ TORCH_LIBRARY_EXPAND(CONCAT(TORCH_EXTENSION_NAME, _custom_ar), custom_ar) {
       "int reg_buffer_sz_bytes) -> ()");
   custom_ar.impl("all_reduce", torch::kCUDA, &all_reduce);
   custom_ar.def(
+      "all_reduce_gemma_rms_norm(int fa, Tensor inp, Tensor "
+      "residual, Tensor weight, Tensor! normalized_out, Tensor! residual_out, "
+      "int reg_buffer, int reg_buffer_sz_bytes, float epsilon) -> ()");
+  custom_ar.impl("all_reduce_gemma_rms_norm", torch::kCUDA,
+                 &sm70_all_reduce_gemma_rms_norm);
+  custom_ar.def(
       "sm70_tp2_all_reduce_gemma_rms_norm(int fa, Tensor inp, Tensor "
       "residual, Tensor weight, Tensor! normalized_out, Tensor! residual_out, "
       "int reg_buffer, int reg_buffer_sz_bytes, float epsilon) -> ()");
@@ -1655,6 +1745,12 @@ TORCH_LIBRARY_EXPAND(CONCAT(TORCH_EXTENSION_NAME, _custom_ar), custom_ar) {
       "residual, Tensor weight, Tensor! normalized_out, Tensor! residual_out, "
       "int reg_buffer, int reg_buffer_sz_bytes, float epsilon) -> ()");
   custom_ar.impl("sm70_tp4_all_reduce_gemma_rms_norm", torch::kCUDA,
+                 &sm70_tp4_all_reduce_gemma_rms_norm);
+  custom_ar.def(
+      "sm70_tp4_all_reduce_gemma_rms_norm_mtp(int fa, Tensor inp, Tensor "
+      "residual, Tensor weight, Tensor! normalized_out, Tensor! residual_out, "
+      "int reg_buffer, int reg_buffer_sz_bytes, float epsilon) -> ()");
+  custom_ar.impl("sm70_tp4_all_reduce_gemma_rms_norm_mtp", torch::kCUDA,
                  &sm70_tp4_all_reduce_gemma_rms_norm);
   custom_ar.def(
       "sm70_tp4_all_reduce_gemma_rms_norm_reference(int fa, Tensor inp, Tensor "
@@ -1740,12 +1836,16 @@ TORCH_LIBRARY_EXPAND(CONCAT(TORCH_EXTENSION_NAME, _custom_ar), custom_ar) {
 
   custom_ar.def("dispose", &dispose);
   custom_ar.def("meta_size", &meta_size);
+  custom_ar.def("sm70_tp2_push_allreduce_buffer_size",
+                &sm70_tp2_push_allreduce_buffer_size);
   custom_ar.def("sm70_tp4_push_allreduce_buffer_size",
                 &sm70_tp4_push_allreduce_buffer_size);
   custom_ar.def("sm70_tp8_hierarchical_push_allreduce_buffer_size",
                 &sm70_tp8_hierarchical_push_allreduce_buffer_size);
 
   custom_ar.def("register_buffer", &register_buffer);
+  custom_ar.def("register_sm70_tp2_push_allreduce_buffer",
+                &register_sm70_tp2_push_allreduce_buffer);
   custom_ar.def("register_sm70_tp4_push_allreduce_buffer",
                 &register_sm70_tp4_push_allreduce_buffer);
   custom_ar.def("register_sm70_tp8_hierarchical_push_allreduce_buffer",

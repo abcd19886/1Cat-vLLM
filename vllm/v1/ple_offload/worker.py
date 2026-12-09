@@ -228,46 +228,86 @@ def _prefault_module_storage(modules: Iterable[torch.nn.Module]) -> int:
     process_info = process.memory_full_info()
     resident_bytes = process_info.rss
     swap_bytes_before = int(getattr(process_info, "swap", 0))
-    memory = psutil.virtual_memory()
-    headroom_bytes = max(4 * GiB_bytes, memory.total // 10)
+
+    def _effective_host_mem() -> tuple[int, int]:
+        """Return (effective_total, effective_available) bytes honoring cgroups."""
+        try:
+            from vllm.sm70_profiles.hardware import read_host_memory
+
+            snap = read_host_memory()
+            if snap.effective_total_bytes > 0:
+                return snap.effective_total_bytes, snap.effective_available_bytes
+        except Exception:  # noqa: BLE001
+            pass
+        vm = psutil.virtual_memory()
+        return int(vm.total), int(vm.available)
+
+    eff_total, eff_avail = _effective_host_mem()
+    headroom_bytes = max(4 * GiB_bytes, eff_total // 10)
     missing_bytes = min(
         required_bytes,
         max(required_bytes - resident_bytes, swap_bytes_before, 0),
     )
-    if missing_bytes + headroom_bytes > memory.available:
+    if missing_bytes + headroom_bytes > eff_avail:
         logger.warning(
             "Skipping PLE RAM prefault: %.2f GiB may be non-resident, but "
             "only %.2f GiB host RAM is available with %.2f GiB reserved "
             "as runtime headroom.",
             missing_bytes / GiB_bytes,
-            memory.available / GiB_bytes,
+            eff_avail / GiB_bytes,
             headroom_bytes / GiB_bytes,
         )
         return 0
 
     page_bytes = int(os.sysconf("SC_PAGE_SIZE"))
-    # Small steps: this runs beside the serving loop, so return the GIL often.
+    # Small steps: this runs beside the serving loop, so return the GIL often
+    # and abort early if host/cgroup headroom tightens mid-prefault.
     chunk_bytes = 16 * 1024 * 1024
+    check_interval_bytes = 128 * 1024 * 1024
     checksum = 0
+    touched_bytes = 0
+    since_check = 0
+    aborted_early = False
     started = time.perf_counter()
     for view in storage_views:
         for start in range(0, view.numel(), chunk_bytes):
-            page_heads = view[start : start + chunk_bytes : page_bytes]
+            end = min(start + chunk_bytes, view.numel())
+            page_heads = view[start:end:page_bytes]
             checksum ^= int(page_heads.sum(dtype=torch.int64).item())
+            step_bytes = end - start
+            touched_bytes += step_bytes
+            since_check += step_bytes
+            if since_check >= check_interval_bytes:
+                since_check = 0
+                _, cur_avail = _effective_host_mem()
+                if cur_avail < headroom_bytes:
+                    aborted_early = True
+                    logger.warning(
+                        "Stopping PLE RAM prefault early after %.2f / %.2f GiB: "
+                        "available host/cgroup RAM dropped to %.2f GiB "
+                        "(reserved headroom %.2f GiB).",
+                        touched_bytes / GiB_bytes,
+                        required_bytes / GiB_bytes,
+                        cur_avail / GiB_bytes,
+                        headroom_bytes / GiB_bytes,
+                    )
+                    break
+        if aborted_early:
+            break
     elapsed = time.perf_counter() - started
     full_info = process.memory_full_info()
     swap_bytes = int(getattr(full_info, "swap", 0))
     logger.info(
         "PLE RAM prefault touched %.2f GiB in %.2f s "
         "(process RSS %.2f GiB, swap %.2f -> %.2f GiB).",
-        required_bytes / GiB_bytes,
+        touched_bytes / GiB_bytes,
         elapsed,
         full_info.rss / GiB_bytes,
         swap_bytes_before / GiB_bytes,
         swap_bytes / GiB_bytes,
     )
     del checksum
-    return required_bytes
+    return touched_bytes
 
 
 def _log_ple_host_memory_capacity(layers: Iterable[PleOffloadLayer]) -> int:
@@ -319,6 +359,7 @@ class PleOffloadInputBuffers:
     input_ids_buf: torch.Tensor  # int32 (max_num_tokens,)
     query_start_loc_buf: torch.Tensor  # int32 (max_num_reqs + 1,)
     ngram_context_buf: torch.Tensor | None  # int32 (max_num_reqs, ngram_context_len)
+    request_done_buf: torch.Tensor | None = None  # int64 (1,), last finished seq
 
 
 @dataclass
@@ -517,6 +558,12 @@ class PleOffloadWorker:
         """Load PLE weights, accept registrations, and run the request loop."""
         decorate_logs("PleOffloadWorker")
         _configure_ple_numa_locality(vllm_config)
+        with contextlib.suppress(Exception):
+            get_aff = getattr(os, "sched_getaffinity", None)
+            avail_cpus = len(get_aff(0)) if callable(get_aff) else (os.cpu_count() or 4)
+            ple_threads = max(1, min(4, avail_cpus))
+            if torch.get_num_threads() < ple_threads:
+                torch.set_num_threads(ple_threads)
         ready_reader, ready_writer = ready_pipe
         ready_reader.close()
         shutdown_event = threading.Event()
@@ -883,6 +930,7 @@ class PleOffloadRunner:
                     input_ids_buf=registration.input_ids_buf,
                     query_start_loc_buf=registration.query_start_loc_buf,
                     ngram_context_buf=registration.ngram_context_buf,
+                    request_done_buf=registration.request_done_buf,
                 )
 
         if set(self._input_bufs) != set(range(dp_size)):
@@ -905,6 +953,9 @@ class PleOffloadRunner:
                     )
                 targets.sort(key=lambda target: target.tp_rank)
                 if all(t.cpu_output_buffer is not None for t in targets):
+                    for t in targets:
+                        assert t.cpu_output_buffer is not None
+                        t.cpu_output_buffer.zero_()
                     self._pinned_bufs[dp_rank][layer_name] = targets[
                         0
                     ].cpu_output_buffer
@@ -1253,3 +1304,10 @@ class PleOffloadRunner:
                         with torch.cuda.stream(target.copy_stream):
                             destination.copy_(result, non_blocking=True)
                             target.sem.signal(target.copy_stream)
+
+        # Every layer has read this request's inputs; the connector may now
+        # stage the next request into the shared input buffers.
+        for dp_rank, request in requests_by_dp.items():
+            done = self._input_bufs[dp_rank].request_done_buf
+            if done is not None and request.seq > 0:
+                done[0] = request.seq

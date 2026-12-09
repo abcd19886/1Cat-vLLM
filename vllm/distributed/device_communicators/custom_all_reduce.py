@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import os
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from typing import cast
 
 import regex as re
@@ -249,6 +249,7 @@ class CustomAllreduce:
         symm_mem_enabled=False,
         long_prefill_fusion_enabled=False,
         verify_p2p=False,
+        enable_direct_push=True,
     ) -> None:
         """
         Args:
@@ -267,6 +268,7 @@ class CustomAllreduce:
         self._IS_CAPTURING = False
         self.disabled = True
         self.long_prefill_output_ptrs: list[int] | None = None
+        self.tp2_push_buffer_ptrs: list[int] | None = None
         self.sm70_tp4_push_buffer_ptrs: list[int] | None = None
         self.sm70_tp8_hierarchical_push_buffer_ptrs: list[int] | None = None
 
@@ -351,10 +353,22 @@ class CustomAllreduce:
         # where custom allreduce is not supported
         # this checks hardware and driver support for NVLink
         assert current_platform.is_cuda_alike()
+        if os.environ.get("NCCL_P2P_DISABLE", "").strip() == "1":
+            logger.warning(
+                "Custom allreduce is disabled because NCCL_P2P_DISABLE=1 is set."
+            )
+            return
         fully_connected = current_platform.is_fully_connected(physical_device_ids)
         tp8_hierarchical = False
         hierarchical_peer_ranks: tuple[int, ...] | None = None
-        if world_size > 2 and not fully_connected:
+        if not fully_connected and (
+            world_size > 2
+            or (
+                device_capability is not None
+                and device_capability.major == 7
+                and world_size == 2
+            )
+        ):
             sm70_tp8_candidate = (
                 self._policy.tp8_hierarchical
                 and world_size == 8
@@ -365,8 +379,9 @@ class CustomAllreduce:
             if not sm70_tp8_candidate:
                 logger.warning(
                     "Custom allreduce is disabled because it's not supported on"
-                    " more than two PCIe-only GPUs. To silence this warning, "
-                    "specify disable_custom_all_reduce=True explicitly."
+                    " PCIe-only GPUs (world_size=%d). To silence this warning, "
+                    "specify disable_custom_all_reduce=True explicitly.",
+                    world_size,
                 )
                 return
 
@@ -403,14 +418,27 @@ class CustomAllreduce:
         # On AMD GPU, p2p is always enabled between XGMI connected GPUs
         if tp8_hierarchical or current_platform.is_rocm():
             p2p_ok = True
-        elif verify_p2p:
-            p2p_ok = _group_p2p_verified(
-                self.group,
-                device.index,
-                [device_ids.index(physical) for physical in physical_device_ids],
-            )
         else:
-            p2p_ok = _can_p2p(rank, world_size)
+            try:
+                group_device_indices = [
+                    device_ids.index(physical) for physical in physical_device_ids
+                ]
+            except ValueError:
+                group_device_indices = None
+            if verify_p2p or (
+                group_device_indices is not None
+                and group_device_indices != list(range(world_size))
+            ):
+                if group_device_indices is None:
+                    p2p_ok = False
+                else:
+                    p2p_ok = _group_p2p_verified(
+                        self.group,
+                        device.index,
+                        group_device_indices,
+                    )
+            else:
+                p2p_ok = _can_p2p(rank, world_size)
         if not p2p_ok:
             logger.warning(
                 "Custom allreduce is disabled because your platform lacks "
@@ -420,13 +448,22 @@ class CustomAllreduce:
             return
 
         self.disabled = False
+        self.max_size = max_size
+        # Provisioning the long-prefill fusion buffers must not widen ordinary
+        # custom-AR dispatch beyond its established 8-MiB policy. The fused
+        # predicate below uses the full allocation capacity explicitly.
+        self.dispatch_max_size = (
+            min(max_size, 8192 * 1024) if long_prefill_fusion_enabled else max_size
+        )
         # Buffers memory are owned by this Python class and passed to C++.
         # Metadata composes of two parts: metadata for synchronization and a
-        # temporary buffer for storing intermediate allreduce results.
+        # temporary buffer for storing intermediate 2-stage allreduce results
+        # (never used by long-prefill RS+Norm+AG, so cap by dispatch_max_size).
         meta_scratch_size = max(
-            max_size,
+            self.dispatch_max_size,
             _SM70_TP8_HIERARCHICAL_SCRATCH_BYTES if tp8_hierarchical else 0,
         )
+        self.meta_scratch_size = meta_scratch_size
         self.meta_ptrs = self.create_shared_buffer(
             self._native.meta_size() + meta_scratch_size,
             group=group,
@@ -452,13 +489,6 @@ class CustomAllreduce:
         self.rank_data = torch.empty(
             8 * 1024 * 1024, dtype=torch.uint8, device=self.device
         )
-        self.max_size = max_size
-        # Provisioning the long-prefill fusion buffers must not widen ordinary
-        # custom-AR dispatch beyond its established 8-MiB policy. The fused
-        # predicate below uses the full allocation capacity explicitly.
-        self.dispatch_max_size = (
-            min(max_size, 8192 * 1024) if long_prefill_fusion_enabled else max_size
-        )
         self.rank = rank
         self.world_size = world_size
         self.fully_connected = fully_connected
@@ -474,7 +504,25 @@ class CustomAllreduce:
             )
             self._native.register_buffer(self._ptr, self.long_prefill_output_ptrs)
         if (
-            self._policy.tp4_push
+            enable_direct_push
+            and self._policy.tp4_push
+            and world_size == 2
+            and fully_connected
+            and current_platform.is_cuda()
+            and device_capability is not None
+            and device_capability.major == 7
+            and device_capability.minor == 0
+        ):
+            self.tp2_push_buffer_ptrs = ops.maybe_register_tp2_push_buffer(
+                self._native,
+                self._ptr,
+                self.create_shared_buffer,
+                group,
+                logger,
+            )
+        if (
+            enable_direct_push
+            and self._policy.tp4_push
             and world_size == 4
             and fully_connected
             and current_platform.is_cuda()
@@ -513,7 +561,8 @@ class CustomAllreduce:
             )
             logger.info(
                 "SM70 TP4 SGLang-style push all-reduce enabled for the "
-                "FP16 80-KiB verifier, 8-KiB decode, and 5-KiB Qwen4Exp "
+                "FP16 verifier messages through 640 KiB, 8-KiB decode, "
+                "and 5-KiB Qwen4Exp "
                 "payloads; batch payloads are %s, 5-KiB sum2 is %s, "
                 "and opt-in 25-KiB MTP4 is %s.",
                 qwen38_batch_status,
@@ -544,7 +593,10 @@ class CustomAllreduce:
             tp8_hierarchical,
             self.dispatch_max_size,
             self.max_size,
-            self.sm70_tp4_push_buffer_ptrs is not None,
+            (
+                self.sm70_tp4_push_buffer_ptrs is not None
+                or self.tp2_push_buffer_ptrs is not None
+            ),
             self.long_prefill_output_ptrs is not None,
         )
 
@@ -563,6 +615,8 @@ class CustomAllreduce:
                 yield
             finally:
                 self._IS_CAPTURING = False
+                if hasattr(torch.ops._C, "sm70_reset_direct_push_mailbox"):
+                    torch.ops._C.sm70_reset_direct_push_mailbox()
             # Register only after successful capture. On failure a peer can
             # still be inside CUDA work: a CPU collective here hides the error
             # and prevents the executor from terminating the failed worker.
@@ -750,6 +804,83 @@ class CustomAllreduce:
             self._ptr, lora, weight, branches, output
         )
 
+    def can_all_reduce_gemma_rms_norm(self, inp, residual, weight) -> bool:
+        return bool(
+            not self.disabled
+            and self.world_size in (2, 4)
+            and residual.dtype == torch.float32
+            and self._native.has("all_reduce_gemma_rms_norm")
+            and self.capabilities.gemma_norm(
+                inp, residual, weight, world_size=self.world_size, long=False
+            )
+        )
+
+    def _tp2_push_norm_active(self, inp: torch.Tensor, residual: torch.Tensor) -> bool:
+        return bool(
+            self.tp2_push_buffer_ptrs is not None
+            and self._policy.native.raw("custom_allreduce_algo") is None
+            and residual.dtype == torch.float32
+            and inp.ndim == 2
+            and 1 <= inp.shape[0] <= 64
+            and inp.shape[1] == 5120
+        )
+
+    def _tp4_push_norm_active(self, inp: torch.Tensor, residual: torch.Tensor) -> bool:
+        algo = self._policy.native.raw("custom_allreduce_algo")
+        return bool(
+            self.sm70_tp4_push_buffer_ptrs is not None
+            and algo in (None, "1stage", "oneshot")
+            and residual.dtype == torch.float32
+            and inp.ndim == 2
+            and 1 <= inp.shape[0] <= 64
+            and inp.shape[1] == 5120
+        )
+
+    def _tp2_push_ar_active(self, inp: torch.Tensor) -> bool:
+        nbytes = inp.numel() * inp.element_size()
+        return bool(
+            self.tp2_push_buffer_ptrs is not None
+            and self._policy.native.raw("custom_allreduce_algo") is None
+            and inp.dtype == torch.float16
+            and 0 < nbytes <= 64 * 5120 * 2
+            and nbytes % 16 == 0
+        )
+
+    def all_reduce_gemma_rms_norm(
+        self,
+        inp: torch.Tensor,
+        residual: torch.Tensor,
+        weight: torch.Tensor,
+        epsilon: float,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if not self.can_all_reduce_gemma_rms_norm(inp, residual, weight):
+            raise RuntimeError("Ordered all-reduce RMSNorm is unavailable")
+        normalized_out = torch.empty_like(inp)
+        residual_out = torch.empty_like(residual)
+        direct_push = self._tp2_push_norm_active(
+            inp, residual
+        ) or self._tp4_push_norm_active(inp, residual)
+        registered = direct_push or (
+            self._IS_CAPTURING and torch.cuda.is_current_stream_capturing()
+        )
+        if not direct_push and registered:
+            safe_inp = self._ipc_graph_input(inp)
+            registered = safe_inp is not None
+            if safe_inp is not None:
+                inp = safe_inp
+        self._native.all_reduce_gemma_rms_norm(
+            self._ptr,
+            inp,
+            residual,
+            weight,
+            normalized_out,
+            residual_out,
+            0 if registered else self.buffer_ptrs[self.rank],
+            0 if registered else self.max_size,
+            epsilon,
+        )
+        return normalized_out, residual_out
+
     def sm70_tp2_all_reduce_gemma_rms_norm(
         self,
         inp: torch.Tensor,
@@ -761,8 +892,11 @@ class CustomAllreduce:
             raise RuntimeError("SM70 TP2 fused all-reduce RMSNorm is unavailable")
         normalized_out = torch.empty_like(inp)
         residual_out = torch.empty_like(residual, dtype=torch.float32)
-        registered = self._IS_CAPTURING and torch.cuda.is_current_stream_capturing()
-        if registered:
+        direct_push = self._tp2_push_norm_active(inp, residual)
+        registered = direct_push or (
+            self._IS_CAPTURING and torch.cuda.is_current_stream_capturing()
+        )
+        if not direct_push and registered:
             safe_inp = self._ipc_graph_input(inp)
             registered = safe_inp is not None
             if safe_inp is not None:
@@ -799,13 +933,16 @@ class CustomAllreduce:
         weight: torch.Tensor,
         epsilon: float,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Fuse the eight-row push collective, residual add, and Gemma norm."""
+        """Fuse the verifier push collective, residual add, and Gemma norm."""
         if not self.can_sm70_tp4_all_reduce_gemma_rms_norm(inp, residual, weight):
             raise RuntimeError("SM70 TP4 fused all-reduce RMSNorm is unavailable")
         normalized_out = torch.empty_like(inp)
         residual_out = torch.empty_like(residual, dtype=torch.float32)
-        registered = self._IS_CAPTURING and torch.cuda.is_current_stream_capturing()
-        if registered:
+        direct_push = self._tp4_push_norm_active(inp, residual)
+        registered = direct_push or (
+            self._IS_CAPTURING and torch.cuda.is_current_stream_capturing()
+        )
+        if not direct_push and registered:
             safe_inp = self._ipc_graph_input(inp)
             registered = safe_inp is not None
             if safe_inp is not None:
@@ -831,8 +968,14 @@ class CustomAllreduce:
         residual: torch.Tensor,
         weight: torch.Tensor,
     ) -> bool:
-        return not self.disabled and self.capabilities.gemma_norm(
-            inp, residual, weight, world_size=4, long=False
+        return (
+            not self.disabled
+            and self.capabilities.gemma_norm(
+                inp, residual, weight, world_size=4, long=False
+            )
+            and ops.custom_ar_verifier_norm_rows_supported(
+                self._native.namespace, inp.shape[0]
+            )
         )
 
     def sm70_tp4_reduce_scatter_gemma_rms_norm_all_gather(
@@ -893,8 +1036,12 @@ class CustomAllreduce:
         residual: torch.Tensor,
         weight: torch.Tensor,
     ) -> bool:
-        return not self.disabled and self.capabilities.gemma_norm(
-            inp, residual, weight, world_size=4, long=True
+        return (
+            not self.disabled
+            and self.world_size in (2, 4)
+            and self.capabilities.gemma_norm(
+                inp, residual, weight, world_size=self.world_size, long=True
+            )
         )
 
     def top1_argmax(
@@ -1136,6 +1283,8 @@ class CustomAllreduce:
             return None
         if self._IS_CAPTURING:
             if torch.cuda.is_current_stream_capturing():
+                if self._tp2_push_ar_active(input):
+                    return self.all_reduce(input, registered=True)
                 safe_input = self._ipc_graph_input(input)
                 if safe_input is None:
                     # The pre-registered staging buffer is cudaMalloc-backed,
@@ -1159,12 +1308,21 @@ class CustomAllreduce:
     ) -> torch.Tensor | None:
         if self.disabled or not self.should_custom_ar(input_a):
             return None
+        if (
+            self.tp8_hierarchical
+            and self.sm70_tp8_hierarchical_push_buffer_ptrs is None
+        ):
+            # Non-fully-connected TP8 without push buffers has no sum2 kernel;
+            # fall back to all_reduce(input_a + input_b) (#1569).
+            return None
         if input_a.shape != input_b.shape or input_a.dtype != input_b.dtype:
             return None
         if not is_weak_contiguous(input_b):
             return None
         if self._IS_CAPTURING:
             if torch.cuda.is_current_stream_capturing():
+                if self._tp2_push_ar_active(input_a):
+                    return self.all_reduce_sum2(input_a, input_b)
                 safe_a = self._ipc_graph_input(input_a)
                 safe_b = None if safe_a is None else self._ipc_graph_input(input_b)
                 if safe_a is None or safe_b is None:
@@ -1187,6 +1345,9 @@ class CustomAllreduce:
                     rank=self.rank,
                 )
                 self.long_prefill_output_ptrs = None
+            if self.tp2_push_buffer_ptrs is not None:
+                self.free_shared_buffer(self.tp2_push_buffer_ptrs, rank=self.rank)
+                self.tp2_push_buffer_ptrs = None
             if self.sm70_tp4_push_buffer_ptrs is not None:
                 self.free_shared_buffer(self.sm70_tp4_push_buffer_ptrs, rank=self.rank)
                 self.sm70_tp4_push_buffer_ptrs = None
@@ -1234,4 +1395,11 @@ class CustomAllreduce:
         if rank is None:
             rank = dist.get_rank(group=group)
         if ops is not None:
-            ops.free_shared_buffer(pointers[rank])
+            close_peer = getattr(torch.ops._C, "sm70_ring_close_mem_handle", None)
+            if close_peer is not None:
+                for i, ptr in enumerate(pointers):
+                    if i != rank and ptr:
+                        with suppress(Exception):
+                            close_peer(ptr)
+            if 0 <= rank < len(pointers) and pointers[rank]:
+                ops.free_shared_buffer(pointers[rank])

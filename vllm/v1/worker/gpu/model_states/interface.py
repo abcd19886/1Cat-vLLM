@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import ABC, abstractmethod
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.nn as nn
@@ -15,6 +15,9 @@ from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.states import RequestState
 from vllm.v1.worker.utils import AttentionGroup
+
+if TYPE_CHECKING:
+    from vllm.v1.ple_offload.protocol import PleCpuInputs
 
 
 class ModelSpecificAttnMetadata:
@@ -36,6 +39,12 @@ class ModelSpecificAttnMetadata:
 
 
 class ModelState(ABC):
+    requires_exact_prefill_rows: bool = False
+    """Padded piecewise prefill changes this target's numerical execution path."""
+
+    requires_uncaptured_prefill_continuation: bool = False
+    """Prefill that resumes from earlier prompt tokens needs uncaptured execution."""
+
     supports_early_input_preparation: bool = False
     """Inputs can be prepared from request/token buffers before attention metadata.
 
@@ -60,7 +69,28 @@ class ModelState(ABC):
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
         return None
 
+    def remove_request(self, req_index: int) -> None:
+        """Release optional model-owned host state for a finished request slot."""
+        return None
+
+    def mount_decode_ckpt_blocks(
+        self,
+        req_index: int,
+        even_ids: list[int],
+        odd_ids: list[int],
+    ) -> None:
+        """Bind ping-pong Mamba state block IDs for 64-token decode checkpoints."""
+        return None
+
+    def flush_decode_ckpt_blocks(self) -> None:
+        """Flush staged decode checkpoint slot updates to device."""
+        return None
+
     def apply_staged_writes(self) -> None:
+        return None
+
+    def ple_cpu_inputs(self, input_batch: InputBatch) -> "PleCpuInputs | None":
+        """Host PLE inputs for an early request; None keeps the device path."""
         return None
 
     def preprocess_state(

@@ -6,6 +6,7 @@ from collections import defaultdict
 from collections.abc import Sequence
 
 from vllm.utils.math_utils import cdiv
+from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_utils import (
     BlockHashList,
@@ -104,11 +105,15 @@ class SingleTypeKVCacheManager(ABC):
         self.reuse_window: int | None = None
         # Cache-hit alignment, set by the coordinator (its ``lcm_block_size``).
         self.alignment_tokens: int | None = None
+        # Keep expired sliding-window pages until they trail by one alignment
+        # (see remove_skipped_blocks), so a follow-up turn hits after a reply.
+        self.hold_reply_window = False
         self.mamba_replay_lookbehind = False
         # The coordinator's ``prefix_cache_retention_interval``: a positive
         # value keeps a Mamba state every that many tokens, which a sliding
         # window must also keep its run for.
         self.retention_interval: int | None = None
+        self._window_checkpoints: dict[str, tuple[int, ...]] = {}
 
     def take_pending_boundary_state_offloads(
         self,
@@ -149,29 +154,28 @@ class SingleTypeKVCacheManager(ABC):
             num_tokens_main_model: The number of tokens for the main model (aka target
                 model in spec decode). w/o spec decode, it is num_tokens;
                 with spec decode, it is num_tokens - num_lookahead_tokens.
-            apply_admission_cap: If True, clamp by `num_required_blocks` by
-                `_max_admission_blocks_per_request`for recycling-aware specs
-                (SWA, chunked-local).
+            apply_admission_cap: Bound additional free-pool demand for
+                recycling-aware specs (SWA, chunked-local).
 
         Returns:
             The number of blocks to allocate.
         """
 
         num_required_blocks = cdiv(num_tokens, self.block_size)
-        if apply_admission_cap and self._max_admission_blocks_per_request is not None:
-            # Recycling-aware specs (SWA, chunked-local) cap the per-request
-            # reservation here so admission matches the startup pool sizer
-            # (`SlidingWindowSpec.max_admission_blocks_per_request` / its
-            # chunked-local counterpart). `remove_skipped_blocks` runs from
-            # `allocate_slots` before each chunk's `get_num_blocks_to_allocate`,
-            # so per-request peak real-held blocks <= this cap, which keeps
-            # `sum(reservations) <= pool` <=> `sum(peak_real_held) <= pool`.
-            # Drift between the two would re-introduce the deadlock from
-            # issue #39734 or, worse, mid-prefill OOM.
-            num_required_blocks = min(
-                num_required_blocks, self._max_admission_blocks_per_request
-            )
-        num_req_blocks = len(self.req_to_blocks.get(request_id, ()))
+        req_blocks = self.req_to_blocks.get(request_id, ())
+        num_req_blocks = len(req_blocks)
+        cap = self._max_admission_blocks_per_request if apply_admission_cap else None
+        if cap is not None and req_blocks:
+            # The pool sizer bounds the peak live window. Only exclusively
+            # held blocks can replenish the free pool when this request slides
+            # past them; releasing a shared block leaves another owner.
+            recyclable = 0
+            for block in reversed(req_blocks):
+                if block.is_null:
+                    break
+                if block.ref_cnt == 1:
+                    recyclable += 1
+            cap = max(cap - recyclable, 0)
 
         if request_id in self.num_cached_block:
             # Fast-path: a running request won't have any new prefix-cache hits.
@@ -179,7 +183,8 @@ class SingleTypeKVCacheManager(ABC):
             # NOTE: With speculative decoding, request's blocks may be allocated
             # for draft tokens which are later rejected. In this case,
             # num_required_blocks may be smaller than num_req_blocks.
-            return max(num_required_blocks - num_req_blocks, 0)
+            additional = max(num_required_blocks - num_req_blocks, 0)
+            return additional if cap is None else min(additional, cap)
 
         num_skipped_tokens = self.get_num_skipped_tokens(total_computed_tokens)
         num_local_computed_blocks = len(new_computed_blocks) + num_req_blocks
@@ -205,7 +210,11 @@ class SingleTypeKVCacheManager(ABC):
         num_evictable_blocks = self._get_num_evictable_blocks(
             new_computed_blocks[num_skipped_new_computed_blocks:]
         )
-        return num_new_blocks + num_evictable_blocks
+        additional = num_new_blocks + num_evictable_blocks
+        # Account for skipped positions and local hits before applying the
+        # physical cap. Otherwise a long prefix can erase the reservation
+        # even though its shared blocks will not return to the free pool.
+        return additional if cap is None else min(additional, cap)
 
     def allocate_new_computed_blocks(
         self,
@@ -282,6 +291,10 @@ class SingleTypeKVCacheManager(ABC):
                 FullAttentionSpec,
                 TQFullAttentionSpec,
                 MLAAttentionSpec,
+            ) or (
+                isinstance(self.kv_cache_spec, MambaSpec)
+                and self.kv_cache_spec.mamba_type
+                in (MambaAttentionBackendEnum.SHORT_CONV, "short_conv")
             ):
                 self.new_block_ids.extend(b.block_id for b in allocated_blocks)
 
@@ -316,6 +329,10 @@ class SingleTypeKVCacheManager(ABC):
                 FullAttentionSpec,
                 TQFullAttentionSpec,
                 MLAAttentionSpec,
+            ) or (
+                isinstance(self.kv_cache_spec, MambaSpec)
+                and self.kv_cache_spec.mamba_type
+                in (MambaAttentionBackendEnum.SHORT_CONV, "short_conv")
             ):
                 self.new_block_ids.extend(b.block_id for b in new_blocks)
             return new_blocks
@@ -358,6 +375,22 @@ class SingleTypeKVCacheManager(ABC):
                 future cache hit.
         """
         num_cached_blocks = self.num_cached_block.get(request.request_id, 0)
+        if (
+            self.reuse_window is not None
+            and self.retention_interval is not None
+            and request.request_id not in self._window_checkpoints
+        ):
+            # At the first cache write this is the prefix borrowed at admission.
+            # A later write advances num_cached_block past the borrowed state.
+            alignment = alignment_tokens or self.alignment_tokens or self.block_size
+            candidates = (
+                num_cached_blocks * self.block_size,
+                request.shared_prefix_boundary // alignment * alignment,
+                *getattr(request, "prefix_cache_boundaries", ()),
+            )
+            self._window_checkpoints[request.request_id] = tuple(
+                b for b in candidates if b > 0 and b % alignment == 0
+            )
         num_full_blocks = self.num_hashed_full_blocks(request, num_tokens)
 
         if num_cached_blocks >= num_full_blocks:
@@ -420,6 +453,7 @@ class SingleTypeKVCacheManager(ABC):
 
         self.block_pool.free_blocks(ordered_blocks)
         self.num_cached_block.pop(request_id, None)
+        self._window_checkpoints.pop(request_id, None)
 
     @abstractmethod
     def get_num_common_prefix_blocks(self, running_request_id: str) -> int:
@@ -536,16 +570,17 @@ class SingleTypeKVCacheManager(ABC):
             # the real-held SWA capacity used by admission and pool sizing.
             self.block_pool.free_blocks(replay)
 
-    def _cached_windows(self, num_prompt_tokens: int | None) -> list[tuple[int, int]]:
+    def _cached_windows(
+        self, num_prompt_tokens: int | None, checkpoints: Sequence[int] = ()
+    ) -> list[tuple[int, int]]:
         """Block ranges a later prompt can resume from.
 
         A hit ends on an ``alignment_tokens`` boundary and, for a sliding
         window, consults only the blocks ``reachable_block_mask`` caches there:
         the ``need``-wide run ending at that boundary, shifted by one when
-        EAGLE peeks past it. Two kinds of boundary can serve a hit: the last
-        one of the prompt, which a repeat looks up, and each Mamba state a
-        positive ``retention_interval`` keeps, which a prompt sharing only an
-        earlier part resumes from. Once outside the live attention window,
+        EAGLE peeks past it. A future request can reuse the prompt tail, an
+        interval checkpoint, a borrowed prefix, or a shared/message boundary
+        retained by the recurrent cache. Once outside the live attention window,
         these blocks retain normal cache priority; all other expired blocks
         are reused first. This preserves the bounded SWA admission reservation.
         """
@@ -565,7 +600,9 @@ class SingleTypeKVCacheManager(ABC):
                 num_prompt_tokens - 1 - (self.block_size if self.use_eagle else 0)
             )
             last = max(0, last_match // alignment) * alignment
-        boundaries = {last} if last > 0 else set()
+        boundaries = set(checkpoints)
+        if last > 0:
+            boundaries.add(last)
         if self.retention_interval:
             boundaries.update(
                 range(self.retention_interval, last, self.retention_interval)
@@ -610,17 +647,31 @@ class SingleTypeKVCacheManager(ABC):
             # A typical case is full attention that we never free any token
             # before the request is finished.
             return
-        num_skipped_blocks = num_skipped_tokens // self.block_size
         if self.reuse_window is None:
-            self._remove_blocks_in_range(request_id, 0, num_skipped_blocks)
+            self._remove_blocks_in_range(
+                request_id, 0, num_skipped_tokens // self.block_size
+            )
             return
+        if self.enable_caching and self.hold_reply_window:
+            # The window a hit at the sequence's final aligned boundary reads
+            # (a later turn resumes after this reply) trails the live window
+            # by up to one alignment and EAGLE's extra page: free those pages
+            # only once they are that far behind, so free() caches them.
+            num_skipped_tokens -= (
+                self.alignment_tokens or self.block_size
+            ) + 2 * self.block_size
+            if num_skipped_tokens <= 0:
+                return
+        num_skipped_blocks = num_skipped_tokens // self.block_size
         # Sliding window: blocks the window has moved past can serve no future
         # hit, so they are reused first -- otherwise a long prefill walks the
         # whole free queue and evicts other requests' prefixes. The exceptions
         # are the cached windows a later prompt resumes from (the last
         # alignment boundary and retained Mamba checkpoints): they keep normal
         # cache priority while remaining evictable.
-        hold = self._cached_windows(num_prompt_tokens)
+        hold = self._cached_windows(
+            num_prompt_tokens, self._window_checkpoints.get(request_id, ())
+        )
         # `num_skipped_tokens` may include tokens that haven't been allocated yet
         # (e.g., when the attention window moves into the external computed tokens
         # range); `_remove_blocks_in_range` caps to the number of blocks that
@@ -731,12 +782,11 @@ class CircularBufferManager(FullAttentionManager):
     ) -> int:
         del (
             num_tokens,
-            new_computed_blocks,
             total_computed_tokens,
             num_tokens_main_model,
             apply_admission_cap,
         )
-        return 0 if self.req_to_blocks.get(request_id) else 1
+        return 0 if (self.req_to_blocks.get(request_id) or new_computed_blocks) else 1
 
     def allocate_new_computed_blocks(
         self,
@@ -745,7 +795,11 @@ class CircularBufferManager(FullAttentionManager):
         num_local_computed_tokens: int,
         num_external_computed_tokens: int,
     ) -> None:
-        del new_computed_blocks, num_local_computed_tokens, num_external_computed_tokens
+        del num_local_computed_tokens, num_external_computed_tokens
+        if new_computed_blocks:
+            self.block_pool.touch(new_computed_blocks)
+            self.req_to_blocks[request_id].extend(new_computed_blocks)
+            return
         self._claim_ring_block(request_id)
 
     def allocate_new_blocks(
@@ -1537,6 +1591,11 @@ class MambaManager(SingleTypeKVCacheManager):
                     num_new_blocks, self.kv_cache_group_id
                 )
                 req_blocks.extend(new_blocks)
+                if self.kv_cache_spec.mamba_type in (
+                    MambaAttentionBackendEnum.SHORT_CONV,
+                    "short_conv",
+                ):
+                    self.new_block_ids.extend(b.block_id for b in new_blocks)
                 self._allocated_block_reqs.add(request_id)
                 return req_blocks[prev_block_len:]
 
@@ -1578,7 +1637,11 @@ class MambaManager(SingleTypeKVCacheManager):
         assert isinstance(kv_cache_spec, MambaSpec)
         block_size = kv_cache_spec.block_size
         # Preserve the previous dense fallback for unproven mixed alignments.
-        if kv_cache_spec.mamba_cache_mode != "align" or alignment_tokens != block_size:
+        if (
+            kv_cache_spec.mamba_cache_mode != "align"
+            or alignment_tokens <= 0
+            or alignment_tokens % block_size != 0
+        ):
             return None
         mask = [False] * (end_block - start_block)
         if retention_interval:
@@ -1603,7 +1666,26 @@ class MambaManager(SingleTypeKVCacheManager):
         *,
         retention_interval: int | None = None,
         replay_boundaries: Sequence[int] = (),
+        computed_horizon: int | None = None,
     ) -> None:
+        # Under GDN/Mamba align + speculative replay (num_speculative_blocks == 0),
+        # a speculative verify round ending exactly on a Mamba block boundary
+        # (2048 * k) defers committing the temporal ssm_state checkpoint into B0
+        # until the next step's at_start replay, while postprocess_state already
+        # updates conv_state in B0. Never publish that uncommitted exact-boundary
+        # decode block into the global prefix cache (on finish or preemption);
+        # once decode advances past the boundary (> 2048 * k), the next call
+        # caches the fully committed B0 before remove_skipped_blocks nulls it.
+        if (
+            self.mamba_cache_mode == "align"
+            and self.num_speculative_blocks == 0
+            and num_tokens > request.num_prompt_tokens
+            and num_tokens % self.block_size == 0
+            # A hybrid coordinator rounds the cacheable range down to the
+            # joint alignment. A later step can already be past that range.
+            and (computed_horizon is None or computed_horizon == num_tokens)
+        ):
+            num_tokens -= 1
         num_cached_blocks_before = self.num_cached_block.get(request.request_id, 0)
         num_full_blocks = self.num_hashed_full_blocks(request, num_tokens)
         if num_cached_blocks_before >= num_full_blocks:
@@ -1611,6 +1693,22 @@ class MambaManager(SingleTypeKVCacheManager):
         boundaries = list(replay_boundaries)
         if boundary := getattr(request, "shared_prefix_boundary", 0):
             boundaries.append(boundary)
+        if req_boundaries := getattr(request, "prefix_cache_boundaries", None):
+            align = alignment_tokens or self.block_size
+            for b in req_boundaries:
+                if b > 0 and b % align == 0:
+                    boundaries.append(b)
+        if (
+            num_tokens > request.num_prompt_tokens
+            and not getattr(self.block_pool, "_device_state_blocks", 0)
+            and self.block_size >= 2048
+        ):
+            decode_start_blk = max(
+                num_cached_blocks_before,
+                request.num_prompt_tokens // self.block_size,
+            )
+            for blk_idx in range(decode_start_blk, num_full_blocks):
+                boundaries.append((blk_idx + 1) * self.block_size)
         mask = self.reachable_block_mask(
             num_cached_blocks_before,
             num_full_blocks,

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections import deque
+from collections import defaultdict, deque
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -377,6 +377,8 @@ def test_abort_request_when_structured_output_fsm_cannot_advance():
     scheduler.kv_event_publisher = Mock()
     scheduler.finished_req_ids = set()
     scheduler.finished_req_ids_dict = None
+    # No shm processor-cache reports pending, as __init__ sets it.
+    scheduler.finished_mm_requests = defaultdict(dict)
     scheduler.vllm_config = Mock()
     scheduler.vllm_config.model_config.enable_return_routed_experts = False
     scheduler.enable_return_routed_experts = False
@@ -387,6 +389,8 @@ def test_abort_request_when_structured_output_fsm_cannot_advance():
     scheduler.mixed_prefill_budget = MixedPrefillBudget(1, 0.0)
     # No speculative decoding, as __init__ derives without a speculative config.
     scheduler.use_lookahead_block_hashes = False
+    # DeepSeek-V4.1 PP look-ahead off, as __init__ sets it by default (9fbc11c6f).
+    scheduler.v41_ahead = False
 
     def free_request(req, delay_free_blocks=False):
         scheduler.finished_req_ids.add(req.request_id)

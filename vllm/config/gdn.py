@@ -5,6 +5,7 @@
 
 import importlib.metadata
 import os
+import platform
 import shutil
 from dataclasses import fields
 from typing import ClassVar, Literal
@@ -39,6 +40,27 @@ GDN_NATIVE_ALIASES = {
 GDN_FALLBACK_ALIASES = {
     "original_prefill": "FLASH_QLA_SM70_USE_ORIGINAL_TILELANG",
 }
+
+
+def _glibc_incompatible_with_cuda128_nvcc() -> bool:
+    """Detect glibc >= 2.41 + CUDA < 12.9 where nvcc hits C23 math header
+    noexcept conflicts during TileLang JIT compilation (#626)."""
+    try:
+        lib, ver = platform.libc_ver()
+        if lib != "glibc" or not ver:
+            return False
+        parts = tuple(int(p) for p in ver.split(".")[:2])
+        if parts < (2, 41):
+            return False
+        import torch
+
+        cuda_ver = getattr(torch.version, "cuda", None)
+        if not cuda_ver:
+            return False
+        c_parts = tuple(int(p) for p in str(cuda_ver).split(".")[:2])
+        return c_parts < (12, 9)
+    except Exception:
+        return False
 
 
 def _tilelang_nvcc_available() -> bool:
@@ -121,6 +143,9 @@ class GdnConfig:
             ):
                 setattr(self, name, True)
                 self.sources[name] = "platform baseline"
+        if self.original_prefill_threads is None:
+            self.original_prefill_threads = 256
+            self.sources["original_prefill_threads"] = "platform baseline"
         # Schedule defaults are already true. Their parser intentionally keeps
         # the original exact-'1' semantics and explicit legacy overrides.
 
@@ -176,17 +201,29 @@ class GdnConfig:
                 field == "original_prefill"
                 and raw is None
                 and value
-                and not _tilelang_nvcc_available()
+                and (
+                    not _tilelang_nvcc_available()
+                    or _glibc_incompatible_with_cuda128_nvcc()
+                )
             ):
                 # The original prefill JIT-compiles with nvcc on first use. A
-                # bare wheel install has none; the prebuilt prefill needs none.
-                logger.warning_once(
-                    "No CUDA toolkit (nvcc) found for TileLang; GDN prefill "
-                    "uses the prebuilt kernel. Set CUDA_HOME to a toolkit to "
-                    "use the original TileLang prefill."
-                )
+                # bare wheel install (or glibc >= 2.41 with CUDA < 12.9) cannot
+                # compile TileLang cleanly; fall back to the prebuilt kernel.
+                if _glibc_incompatible_with_cuda128_nvcc():
+                    logger.warning_once(
+                        "glibc >= 2.41 with CUDA < 12.9 detected; skipping "
+                        "TileLang JIT prefill to avoid C23 math header "
+                        "conflicts (#626) and using the prebuilt GDN kernel."
+                    )
+                    source = "default:glibc_incompatible"
+                else:
+                    logger.warning_once(
+                        "No CUDA toolkit (nvcc) found for TileLang; GDN prefill "
+                        "uses the prebuilt kernel. Set CUDA_HOME to a toolkit to "
+                        "use the original TileLang prefill."
+                    )
+                    source = "default:no_nvcc"
                 value = False
-                source = "default:no_nvcc"
             setattr(self, field, value)
             self.sources[field] = source
         if self.native_verify is None:
@@ -284,10 +321,19 @@ def resolve_gdn_config(vllm_config) -> GdnConfig:
     policy = getattr(kernel, "gdn", None)
     if policy is None:
         policy = GdnConfig()
-    policy.resolve(
-        additional_config=getattr(vllm_config, "additional_config", None),
-        native_verify=bool(getattr(kernel, "sm70_gdn_verify", False)),
-    )
+    if not policy.resolved:
+        from vllm.config.kernel import KernelConfig
+
+        mtp_native_verify = KernelConfig.mtp_native_gdn_verify(
+            getattr(vllm_config, "model_config", None),
+            getattr(vllm_config, "speculative_config", None),
+            getattr(vllm_config, "parallel_config", None),
+        )
+        policy.resolve(
+            additional_config=getattr(vllm_config, "additional_config", None),
+            native_verify=bool(getattr(kernel, "sm70_gdn_verify", False))
+            or mtp_native_verify,
+        )
     return policy
 
 
